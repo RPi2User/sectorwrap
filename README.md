@@ -6,26 +6,33 @@ sector size is larger than the logical sector size expected by Linux.
 The implementation is layered so the sector format and protection rules can be
 tested without SCSI hardware.
 
-## Protection layout
+## Protection layout (trailer v2)
 
-The logical payload is the largest 512-byte-aligned prefix. The remaining tail
-is hidden from the user:
+The logical payload is the largest 512-byte-aligned prefix of the physical
+sector. The first 16 bytes of the remaining tail carry the trailer, the rest
+of the tail is zero:
 
-| Physical sector | Payload | Protection tail |
+| Offset in tail | Bytes | Content |
 |---:|---:|---|
-| 520 | 512 | 4-byte little-endian LBA + 4 bytes `ff` padding |
-| 528 | 512 | 4-byte little-endian LBA + 12-byte BCH parity |
-| 4224 | 4096 | 4-byte little-endian LBA + 124-byte BCH parity |
+| 0 | 8 | LBA, little endian |
+| 8 | 4 | CRC32C over payload and the stored LBA, little endian |
+| 12 | 4 | magic / format version `0x53570002`, little endian |
 
-For a tail smaller than four bytes, the entire tail is filled with `ff`.
-Profiles with at least 16 tail bytes use a versioned Reed-Solomon BCH profile
-over GF(2^8), distributed across codewords below the 255-byte codeword limit.
-The profile is internal and versioned; hardware-specific BCH polynomials can
-be added without changing the mapping API.
+| Physical sector | Payload | Tail |
+|---:|---:|---|
+| 512 | 512 | none, passthrough |
+| 528 | 512 | 16-byte trailer |
+| 4224 | 4096 | 16-byte trailer + 112 zero bytes |
 
-An LBA mismatch is rejected as an addressing error. BCH corruption is corrected
-when within the code's correction capability and rejected with an I/O error
-otherwise. No corrupted sector is replaced with zeroes.
+Other sector sizes (for example 520) are rejected.
+
+A physical sector that consists only of zero bytes is valid and reads as a
+zero payload ("unwritten"). A fresh `sg_format --size=528` therefore needs no
+initialisation pass, and a later UNMAP/discard can be supported safely.
+Anything else without a valid trailer is an I/O error: CRC mismatch, an LBA
+that differs from the requested one (misdirected write), or a missing magic.
+The SSD has its own ECC and end-to-end protection, so the trailer only
+*detects*; it never corrects. No corrupted sector is replaced with zeroes.
 
 ## Architecture
 
@@ -35,8 +42,7 @@ flowchart LR
     K --> UB[Rust ublk adapter]
     UB --> M[SectorMapper]
     M --> G[Geometry and protection profile]
-    G --> L[4-byte LBA word]
-    G --> E[Versioned BCH ECC]
+    G --> L[LBA + CRC32C trailer]
     M --> B[Backend trait]
     B --> S[SG_IO backend]
     B --> X[Mock backend]
@@ -104,7 +110,7 @@ sudo sectorwrap stop /dev/ublkb0
 `start` uses four independent ublk queues by default. Override this with
 `--queues N` when comparing queue counts or when a device/HBA has a lower
 concurrency limit. For a read-only performance comparison, use
-`--raw-payload`; it skips LBA/ECC validation on reads while retaining the
+`--raw-payload`; it skips LBA/CRC validation on reads while retaining the
 protected write path:
 
 ```sh
@@ -114,7 +120,7 @@ sudo sectorwrap start --queues 4 --raw-payload /dev/sg1
 `status` probes every `/dev/sg*` device with SCSI `READ CAPACITY(16)` and
 reports physical sector size, capacity, and active mappings. Native 512-byte
 devices are supported as passthrough mappings; they do not receive synthetic
-LBA/ECC metadata.
+LBA/CRC metadata.
 
 `format` is destructive. It writes every physical sector with a zero payload
 and freshly generated protection data, then synchronizes the device cache. It
@@ -180,7 +186,7 @@ sudo umount /mnt/sectorwrap-test
 ```
 
 Stop the foreground process with `Ctrl-C` after unmounting. Do not format the
-underlying SCSI device directly: that would bypass sectorwrap's LBA and BCH
+underlying SCSI device directly: that would bypass sectorwrap's LBA and CRC
 protection tail.
 
 ## Measure a block device
@@ -220,7 +226,7 @@ queue owns an independent SG_IO file descriptor. This removes the previous
 global backend lock and avoids repeating a physical 4224-byte read for every
 528-byte logical sector. The worker request limit is 1 MiB. Raw-payload mode
 is intended for read benchmarking and intentionally does not validate LBA or
-ECC metadata on reads.
+CRC metadata on reads.
 
 ## License
 

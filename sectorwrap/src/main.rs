@@ -38,7 +38,7 @@ enum CommandLine {
         queues: u16,
         #[arg(
             long,
-            help = "Skip LBA/ECC validation on reads; writes remain protected"
+            help = "Skip LBA/CRC validation on reads; writes remain protected"
         )]
         raw_payload: bool,
         devices: Vec<PathBuf>,

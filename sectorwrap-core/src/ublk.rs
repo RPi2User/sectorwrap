@@ -64,7 +64,7 @@ mod tests {
 
     #[test]
     fn rejects_unaligned_request() {
-        let geometry = Geometry::for_sector_size(520).unwrap();
+        let geometry = Geometry::for_sector_size(528).unwrap();
         let mut target = UblkTarget {
             mapper: SectorMapper {
                 geometry,

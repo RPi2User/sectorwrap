@@ -1,4 +1,3 @@
-use reed_solomon::{Decoder, Encoder};
 use std::io;
 use thiserror::Error;
 
@@ -6,11 +5,19 @@ use thiserror::Error;
 pub mod sgio;
 pub mod ublk;
 
+/// Trailer format version 2 ("SW" 0x02). Replaces the BCH profile of version 1.
+pub const TRAILER_MAGIC: u32 = 0x5357_0002;
+/// Bytes used by the trailer at the start of the hidden tail of every sector.
+pub const TRAILER_BYTES: usize = 16;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Protection {
-    Padding,
-    Lba,
-    LbaBch { ecc_bytes: usize },
+    /// Native 512-byte media: no hidden bytes, no validation.
+    None,
+    /// Trailer v2 after the payload: LBA (u64 LE), CRC32C (u32 LE), magic (u32 LE).
+    /// The CRC covers the payload and the stored LBA. Remaining tail bytes are zero.
+    /// A sector of only zero bytes is valid and reads as a zero payload.
+    TrailerV2,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -22,14 +29,10 @@ pub struct Geometry {
 
 #[derive(Debug, Error)]
 pub enum FormatError {
-    #[error("physical sector must be larger than 512 bytes")]
+    #[error("physical sector must be at least 512 bytes")]
     TooSmall,
-    #[error("physical sector size {0} is not supported")]
+    #[error("physical sector size {0} is not supported (need 512 or a tail of at least 16 bytes)")]
     Unsupported(usize),
-    #[error("payload size must be a non-zero multiple of 512 bytes")]
-    InvalidPayload,
-    #[error("sector size arithmetic overflow")]
-    Overflow,
 }
 
 impl Geometry {
@@ -40,29 +43,18 @@ impl Geometry {
         if physical_bytes == 512 {
             return Ok(Self {
                 physical_bytes,
-                payload_bytes: physical_bytes,
-                protection: Protection::Padding,
+                payload_bytes: 512,
+                protection: Protection::None,
             });
         }
         let payload_bytes = physical_bytes / 512 * 512;
-        if payload_bytes == 0 {
-            return Err(FormatError::InvalidPayload);
-        }
-        let tail = physical_bytes - payload_bytes;
-        let protection = match tail {
-            0..=3 => Protection::Padding,
-            4..=15 => Protection::Lba,
-            16.. => Protection::LbaBch {
-                ecc_bytes: tail - 4,
-            },
-        };
-        if matches!(protection, Protection::LbaBch { ecc_bytes } if ecc_bytes < 12) {
+        if physical_bytes - payload_bytes < TRAILER_BYTES {
             return Err(FormatError::Unsupported(physical_bytes));
         }
         Ok(Self {
             physical_bytes,
             payload_bytes,
-            protection,
+            protection: Protection::TrailerV2,
         })
     }
 
@@ -73,16 +65,14 @@ impl Geometry {
 
 #[derive(Debug, Error)]
 pub enum SectorError {
-    #[error("buffer length {actual} does not match physical sector size {expected}")]
+    #[error("buffer length {actual} does not match sector size {expected}")]
     InvalidSectorLength { actual: usize, expected: usize },
-    #[error("LBA {lba} does not fit in the 32-bit protection word")]
-    LbaOverflow { lba: u64 },
-    #[error("stored LBA {stored} does not match requested LBA {expected}")]
-    LbaMismatch { stored: u32, expected: u32 },
-    #[error("BCH reference parity mismatch")]
-    EccMismatch,
-    #[error("reserved protection bytes are not valid padding")]
-    PaddingMismatch,
+    #[error("sector {lba}: stored LBA {stored} does not match requested LBA")]
+    LbaMismatch { lba: u64, stored: u64 },
+    #[error("sector {lba}: CRC32C mismatch")]
+    CrcMismatch { lba: u64 },
+    #[error("sector {lba}: not written by sectorwrap (bad trailer magic)")]
+    BadMagic { lba: u64 },
     #[error("invalid request alignment")]
     Unaligned,
     #[error("request is outside the backend geometry")]
@@ -93,144 +83,151 @@ pub enum SectorError {
     Io(#[from] io::Error),
 }
 
-/// Version 1 reference protection. Reed-Solomon is a BCH code over GF(2^8).
-const PROFILE_V1: u8 = 1;
-
-fn bch_chunks(data_len: usize, ecc_len: usize) -> usize {
-    let total = data_len + ecc_len;
-    total.div_ceil(200)
-}
-
-fn write_ecc(input: &[u8], out: &mut [u8]) {
-    let chunks = bch_chunks(input.len(), out.len());
-    let base_ecc = out.len() / chunks;
-    let extra = out.len() % chunks;
-    let mut input_pos = 0;
-    let mut out_pos = 0;
-    for i in 0..chunks {
-        let ecc_len = base_ecc + usize::from(i < extra);
-        let data_len = (input.len() - input_pos).min(255 - ecc_len);
-        let encoded = Encoder::new(ecc_len).encode(&input[input_pos..input_pos + data_len]);
-        out[out_pos..out_pos + ecc_len].copy_from_slice(encoded.ecc());
-        input_pos += data_len;
-        out_pos += ecc_len;
-    }
-}
-
-fn correct_bch(input: &[u8], stored: &[u8], output: &mut [u8]) -> bool {
-    let chunks = bch_chunks(input.len(), stored.len());
-    let base_ecc = stored.len() / chunks;
-    let extra = stored.len() % chunks;
-    let mut input_pos = 0;
-    let mut out_pos = 0;
-    let mut ecc_pos = 0;
-    for i in 0..chunks {
-        let ecc_len = base_ecc + usize::from(i < extra);
-        let data_len = (input.len() - input_pos).min(255 - ecc_len);
-        let mut message = Vec::with_capacity(data_len + ecc_len);
-        message.extend_from_slice(&input[input_pos..input_pos + data_len]);
-        message.extend_from_slice(&stored[ecc_pos..ecc_pos + ecc_len]);
-        let corrected = match Decoder::new(ecc_len).correct(&message, None) {
-            Ok(value) => value,
-            Err(_) => return false,
-        };
-        output[out_pos..out_pos + data_len].copy_from_slice(corrected.data());
-        input_pos += data_len;
-        out_pos += data_len;
-        ecc_pos += ecc_len;
-    }
-    true
+fn trailer_crc(payload: &[u8], lba: u64) -> u32 {
+    crc32c::crc32c_append(crc32c::crc32c(payload), &lba.to_le_bytes())
 }
 
 impl Geometry {
-    pub fn encode_sector(&self, lba: u64, payload: &[u8]) -> Result<Vec<u8>, SectorError> {
+    /// Encode one logical sector into `out` (`physical_bytes` long). No allocation.
+    pub fn encode_sector_into(
+        &self,
+        lba: u64,
+        payload: &[u8],
+        out: &mut [u8],
+    ) -> Result<(), SectorError> {
         if payload.len() != self.payload_bytes {
             return Err(SectorError::InvalidSectorLength {
                 actual: payload.len(),
                 expected: self.payload_bytes,
             });
         }
-        let lba32 = u32::try_from(lba).map_err(|_| SectorError::LbaOverflow { lba })?;
-        let mut sector = vec![0xff; self.physical_bytes];
-        sector[..self.payload_bytes].copy_from_slice(payload);
-        match self.protection {
-            Protection::Padding => {}
-            Protection::Lba => {
-                sector[self.payload_bytes..self.payload_bytes + 4]
-                    .copy_from_slice(&lba32.to_le_bytes());
-            }
-            Protection::LbaBch { ecc_bytes } => {
-                let tail = &mut sector[self.payload_bytes..];
-                tail[..4].copy_from_slice(&lba32.to_le_bytes());
-                let mut input = Vec::with_capacity(1 + 4 + self.payload_bytes);
-                input.push(PROFILE_V1);
-                input.extend_from_slice(&lba32.to_le_bytes());
-                input.extend_from_slice(payload);
-                write_ecc(&input, &mut tail[4..4 + ecc_bytes]);
-            }
+        if out.len() != self.physical_bytes {
+            return Err(SectorError::InvalidSectorLength {
+                actual: out.len(),
+                expected: self.physical_bytes,
+            });
         }
-        Ok(sector)
+        out[..self.payload_bytes].copy_from_slice(payload);
+        if self.protection == Protection::TrailerV2 {
+            let tail = &mut out[self.payload_bytes..];
+            tail.fill(0);
+            tail[0..8].copy_from_slice(&lba.to_le_bytes());
+            tail[8..12].copy_from_slice(&trailer_crc(payload, lba).to_le_bytes());
+            tail[12..16].copy_from_slice(&TRAILER_MAGIC.to_le_bytes());
+        }
+        Ok(())
     }
 
-    pub fn decode_sector(&self, lba: u64, sector: &[u8]) -> Result<Vec<u8>, SectorError> {
+    /// Validate one physical sector and copy its payload to `out`. No allocation.
+    pub fn decode_sector_into(
+        &self,
+        lba: u64,
+        sector: &[u8],
+        out: &mut [u8],
+    ) -> Result<(), SectorError> {
         if sector.len() != self.physical_bytes {
             return Err(SectorError::InvalidSectorLength {
                 actual: sector.len(),
                 expected: self.physical_bytes,
             });
         }
-        let lba32 = u32::try_from(lba).map_err(|_| SectorError::LbaOverflow { lba })?;
-        match self.protection {
-            Protection::Padding => {
-                if sector[self.payload_bytes..]
-                    .iter()
-                    .any(|byte| *byte != 0xff)
-                {
-                    return Err(SectorError::PaddingMismatch);
+        if out.len() != self.payload_bytes {
+            return Err(SectorError::InvalidSectorLength {
+                actual: out.len(),
+                expected: self.payload_bytes,
+            });
+        }
+        let payload = &sector[..self.payload_bytes];
+        if self.protection == Protection::TrailerV2 {
+            let tail = &sector[self.payload_bytes..];
+            let stored_lba = u64::from_le_bytes(tail[0..8].try_into().unwrap());
+            let stored_crc = u32::from_le_bytes(tail[8..12].try_into().unwrap());
+            let magic = u32::from_le_bytes(tail[12..16].try_into().unwrap());
+            if magic != TRAILER_MAGIC {
+                if sector.iter().all(|byte| *byte == 0) {
+                    out.fill(0);
+                    return Ok(());
                 }
+                return Err(SectorError::BadMagic { lba });
             }
-            Protection::Lba => {
-                let stored = u32::from_le_bytes(
-                    sector[self.payload_bytes..self.payload_bytes + 4]
-                        .try_into()
-                        .unwrap(),
-                );
-                if stored != lba32 {
-                    return Err(SectorError::LbaMismatch {
-                        stored,
-                        expected: lba32,
-                    });
-                }
-                if sector[self.payload_bytes + 4..]
-                    .iter()
-                    .any(|byte| *byte != 0xff)
-                {
-                    return Err(SectorError::PaddingMismatch);
-                }
+            if trailer_crc(payload, stored_lba) != stored_crc {
+                return Err(SectorError::CrcMismatch { lba });
             }
-            Protection::LbaBch { ecc_bytes } => {
-                let tail = &sector[self.payload_bytes..];
-                let stored = u32::from_le_bytes(tail[..4].try_into().unwrap());
-                if stored != lba32 {
-                    return Err(SectorError::LbaMismatch {
-                        stored,
-                        expected: lba32,
-                    });
-                }
-                let mut input = Vec::with_capacity(1 + 4 + self.payload_bytes);
-                input.push(PROFILE_V1);
-                input.extend_from_slice(&lba32.to_le_bytes());
-                input.extend_from_slice(&sector[..self.payload_bytes]);
-                let mut corrected = vec![0; input.len()];
-                if !correct_bch(&input, &tail[4..4 + ecc_bytes], &mut corrected) {
-                    return Err(SectorError::EccMismatch);
-                }
-                if corrected[5..] != sector[..self.payload_bytes] {
-                    return Ok(corrected[5..].to_vec());
-                }
+            if stored_lba != lba {
+                return Err(SectorError::LbaMismatch {
+                    lba,
+                    stored: stored_lba,
+                });
             }
         }
-        Ok(sector[..self.payload_bytes].to_vec())
+        out.copy_from_slice(payload);
+        Ok(())
+    }
+
+    pub fn encode_sector(&self, lba: u64, payload: &[u8]) -> Result<Vec<u8>, SectorError> {
+        let mut sector = vec![0; self.physical_bytes];
+        self.encode_sector_into(lba, payload, &mut sector)?;
+        Ok(sector)
+    }
+
+    pub fn decode_sector(&self, lba: u64, sector: &[u8]) -> Result<Vec<u8>, SectorError> {
+        let mut payload = vec![0; self.payload_bytes];
+        self.decode_sector_into(lba, sector, &mut payload)?;
+        Ok(payload)
+    }
+
+    /// Encode `payload.len() / payload_bytes` consecutive sectors starting at `first_lba`.
+    pub fn encode_run(
+        &self,
+        first_lba: u64,
+        payload: &[u8],
+        raw: &mut [u8],
+    ) -> Result<(), SectorError> {
+        if payload.is_empty() || !payload.len().is_multiple_of(self.payload_bytes) {
+            return Err(SectorError::Unaligned);
+        }
+        let count = payload.len() / self.payload_bytes;
+        if raw.len() != count * self.physical_bytes {
+            return Err(SectorError::InvalidSectorLength {
+                actual: raw.len(),
+                expected: count * self.physical_bytes,
+            });
+        }
+        for (index, (src, dst)) in payload
+            .chunks_exact(self.payload_bytes)
+            .zip(raw.chunks_exact_mut(self.physical_bytes))
+            .enumerate()
+        {
+            self.encode_sector_into(first_lba + index as u64, src, dst)?;
+        }
+        Ok(())
+    }
+
+    /// Validate and strip `raw.len() / physical_bytes` consecutive sectors.
+    pub fn decode_run(
+        &self,
+        first_lba: u64,
+        raw: &[u8],
+        payload: &mut [u8],
+    ) -> Result<(), SectorError> {
+        if raw.is_empty() || !raw.len().is_multiple_of(self.physical_bytes) {
+            return Err(SectorError::Unaligned);
+        }
+        let count = raw.len() / self.physical_bytes;
+        if payload.len() != count * self.payload_bytes {
+            return Err(SectorError::InvalidSectorLength {
+                actual: payload.len(),
+                expected: count * self.payload_bytes,
+            });
+        }
+        for (index, (src, dst)) in raw
+            .chunks_exact(self.physical_bytes)
+            .zip(payload.chunks_exact_mut(self.payload_bytes))
+            .enumerate()
+        {
+            self.decode_sector_into(first_lba + index as u64, src, dst)?;
+        }
+        Ok(())
     }
 }
 
@@ -318,7 +315,7 @@ impl MockBackend {
     pub fn new(geometry: Geometry, sectors: usize) -> Self {
         Self {
             geometry,
-            image: vec![0xff; geometry.physical_bytes * sectors],
+            image: vec![0; geometry.physical_bytes * sectors],
         }
     }
 
@@ -339,15 +336,7 @@ impl Backend for MockBackend {
             .image
             .get(start..start + self.geometry.physical_bytes)
             .ok_or(SectorError::OutOfRange)?;
-        let payload = self.geometry.decode_sector(lba, raw)?;
-        if out.len() != payload.len() {
-            return Err(SectorError::InvalidSectorLength {
-                actual: out.len(),
-                expected: payload.len(),
-            });
-        }
-        out.copy_from_slice(&payload);
-        Ok(())
+        self.geometry.decode_sector_into(lba, raw, out)
     }
 
     fn write_sector(&mut self, lba: u64, data: &[u8]) -> Result<(), SectorError> {
@@ -374,31 +363,27 @@ mod tests {
     use super::*;
 
     #[test]
-    fn selects_reference_geometries() {
-        assert_eq!(
-            Geometry::for_sector_size(512).unwrap(),
-            Geometry {
-                physical_bytes: 512,
-                payload_bytes: 512,
-                protection: Protection::Padding
-            }
-        );
-        assert_eq!(
-            Geometry::for_sector_size(520).unwrap().protection,
-            Protection::Lba
-        );
-        assert_eq!(
-            Geometry::for_sector_size(528).unwrap().protection,
-            Protection::LbaBch { ecc_bytes: 12 }
-        );
-        assert_eq!(
-            Geometry::for_sector_size(4224).unwrap().protection,
-            Protection::LbaBch { ecc_bytes: 124 }
-        );
-        assert_eq!(
-            Geometry::for_sector_size(513).unwrap().protection,
-            Protection::Padding
-        );
+    fn selects_geometries() {
+        let g512 = Geometry::for_sector_size(512).unwrap();
+        assert_eq!(g512.protection, Protection::None);
+        let g528 = Geometry::for_sector_size(528).unwrap();
+        assert_eq!((g528.payload_bytes, g528.tail_bytes()), (512, 16));
+        assert_eq!(g528.protection, Protection::TrailerV2);
+        let g4224 = Geometry::for_sector_size(4224).unwrap();
+        assert_eq!((g4224.payload_bytes, g4224.tail_bytes()), (4096, 128));
+        assert!(Geometry::for_sector_size(520).is_err());
+        assert!(Geometry::for_sector_size(513).is_err());
+        assert!(Geometry::for_sector_size(256).is_err());
+    }
+
+    #[test]
+    fn trailer_layout_is_stable() {
+        let g = Geometry::for_sector_size(528).unwrap();
+        let sector = g.encode_sector(0x0102, &[0xab; 512]).unwrap();
+        assert_eq!(&sector[512..520], &0x0102u64.to_le_bytes());
+        assert_eq!(&sector[524..528], &TRAILER_MAGIC.to_le_bytes());
+        // CRC32C test vector: crc32c("123456789") = 0xe3069283
+        assert_eq!(crc32c::crc32c(b"123456789"), 0xe306_9283);
     }
 
     #[test]
@@ -410,21 +395,59 @@ mod tests {
         let mut out = vec![0; g.payload_bytes];
         b.read_sector(1, &mut out).unwrap();
         assert_eq!(out, data);
-        b.raw_sector_mut(1).unwrap()[g.payload_bytes] ^= 1;
+        // a sector written for another LBA (misdirected write) is detected
+        let moved = b.raw_sector_mut(1).unwrap().to_vec();
+        b.raw_sector_mut(0).unwrap().copy_from_slice(&moved);
         assert!(matches!(
-            b.read_sector(1, &mut out),
-            Err(SectorError::LbaMismatch { .. })
+            b.read_sector(0, &mut out),
+            Err(SectorError::LbaMismatch { lba: 0, stored: 1 })
         ));
     }
 
     #[test]
-    fn detects_payload_corruption() {
-        let g = Geometry::for_sector_size(4224).unwrap();
-        let mut b = MockBackend::new(g, 1);
-        b.write_sector(0, &vec![0; g.payload_bytes]).unwrap();
-        b.raw_sector_mut(0).unwrap()[0] = 1;
-        let mut out = vec![0; g.payload_bytes];
-        assert!(b.read_sector(0, &mut out).is_ok());
-        assert_eq!(out[0], 0);
+    fn detects_payload_and_trailer_corruption() {
+        for size in [528, 4224] {
+            let g = Geometry::for_sector_size(size).unwrap();
+            let mut b = MockBackend::new(g, 1);
+            let mut out = vec![0; g.payload_bytes];
+            b.write_sector(0, &vec![7; g.payload_bytes]).unwrap();
+            b.raw_sector_mut(0).unwrap()[3] ^= 1;
+            assert!(matches!(
+                b.read_sector(0, &mut out),
+                Err(SectorError::CrcMismatch { .. })
+            ));
+            b.write_sector(0, &vec![7; g.payload_bytes]).unwrap();
+            b.raw_sector_mut(0).unwrap()[g.payload_bytes + 9] ^= 1;
+            assert!(matches!(
+                b.read_sector(0, &mut out),
+                Err(SectorError::CrcMismatch { .. })
+            ));
+        }
+    }
+
+    #[test]
+    fn zero_sector_is_unwritten_but_garbage_is_rejected() {
+        let g = Geometry::for_sector_size(528).unwrap();
+        let mut b = MockBackend::new(g, 2);
+        let mut out = vec![1; g.payload_bytes];
+        b.read_sector(0, &mut out).unwrap();
+        assert!(out.iter().all(|byte| *byte == 0));
+        b.raw_sector_mut(1).unwrap()[100] = 1;
+        assert!(matches!(
+            b.read_sector(1, &mut out),
+            Err(SectorError::BadMagic { lba: 1 })
+        ));
+    }
+
+    #[test]
+    fn run_codec_round_trip() {
+        let g = Geometry::for_sector_size(528).unwrap();
+        let payload: Vec<u8> = (0..512 * 8).map(|i| (i * 7) as u8).collect();
+        let mut raw = vec![0; 528 * 8];
+        g.encode_run(100, &payload, &mut raw).unwrap();
+        let mut back = vec![0; 512 * 8];
+        g.decode_run(100, &raw, &mut back).unwrap();
+        assert_eq!(back, payload);
+        assert!(g.decode_run(101, &raw, &mut back).is_err());
     }
 }

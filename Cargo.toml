@@ -10,4 +10,3 @@ authors = ["Sectorwrap contributors"]
 
 [workspace.dependencies]
 thiserror = "2"
-reed-solomon = "0.2.1"

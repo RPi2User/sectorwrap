@@ -22,7 +22,7 @@ struct Args {
     depth: u16,
     #[arg(
         long,
-        help = "Skip LBA/ECC validation on reads; writes remain protected"
+        help = "Skip LBA/CRC validation on reads; writes remain protected"
     )]
     raw_payload: bool,
 }
@@ -124,12 +124,11 @@ impl Backend for HardwareBackend {
 fn errno(error: &sectorwrap_core::SectorError) -> i32 {
     match error {
         sectorwrap_core::SectorError::Unaligned
-        | sectorwrap_core::SectorError::LbaOverflow { .. }
         | sectorwrap_core::SectorError::OutOfRange
         | sectorwrap_core::SectorError::UnsupportedOperation => libc::EINVAL,
         sectorwrap_core::SectorError::LbaMismatch { .. }
-        | sectorwrap_core::SectorError::EccMismatch
-        | sectorwrap_core::SectorError::PaddingMismatch
+        | sectorwrap_core::SectorError::CrcMismatch { .. }
+        | sectorwrap_core::SectorError::BadMagic { .. }
         | sectorwrap_core::SectorError::InvalidSectorLength { .. }
         | sectorwrap_core::SectorError::Io(_) => libc::EIO,
     }

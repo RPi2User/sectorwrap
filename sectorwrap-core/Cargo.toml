@@ -6,7 +6,7 @@ license.workspace = true
 
 [dependencies]
 thiserror.workspace = true
-reed-solomon.workspace = true
+crc32c = "0.6"
 
 [dev-dependencies]
 tempfile = "3"

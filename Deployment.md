@@ -225,9 +225,11 @@ The format layout is selected from the reported physical sector size:
 
 | Physical sector | User payload | Hidden protection |
 |---:|---:|---|
-| 520 bytes | 512 bytes | 4-byte LBA + 4-byte `0xff` padding |
-| 528 bytes | 512 bytes | 4-byte LBA + 12-byte BCH parity |
-| 4224 bytes | 4096 bytes | 4-byte LBA + 124-byte BCH parity |
+| 528 bytes | 512 bytes | 16-byte trailer: LBA (u64), CRC32C, magic |
+| 4224 bytes | 4096 bytes | 16-byte trailer + 112 zero bytes |
+
+An all-zero sector counts as unwritten, so `sg_format --size=528` is enough
+to prepare a disk; `sectorwrap format` is optional.
 
 Native 512-byte devices are passthrough devices and are intentionally refused
 by `format`.
