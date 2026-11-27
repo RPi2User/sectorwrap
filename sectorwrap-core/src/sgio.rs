@@ -11,17 +11,17 @@ const SG_DXFER_FROM_DEV: i32 = -3;
 const SG_DXFER_TO_DEV: i32 = -2;
 const SG_DXFER_NONE: i32 = -1;
 const MAX_SCSI_BLOCKS_PER_COMMAND: u64 = 128;
-const SG_BUFFER_ALIGNMENT: usize = 512;
+const SG_BUFFER_ALIGNMENT: usize = 4096;
 
-struct AlignedBuffer {
+pub struct AlignedBuffer {
     ptr: *mut u8,
     len: usize,
 }
 
 impl AlignedBuffer {
-    fn new(len: usize) -> Result<Self, SectorError> {
-        let layout =
-            Layout::from_size_align(len, SG_BUFFER_ALIGNMENT).map_err(|_| SectorError::OutOfRange)?;
+    pub fn new(len: usize) -> Result<Self, SectorError> {
+        let layout = Layout::from_size_align(len, SG_BUFFER_ALIGNMENT)
+            .map_err(|_| SectorError::OutOfRange)?;
         let ptr = unsafe { alloc_zeroed(layout) };
         if ptr.is_null() {
             return Err(SectorError::Io(io::Error::other(
@@ -31,7 +31,7 @@ impl AlignedBuffer {
         Ok(Self { ptr, len })
     }
 
-    fn as_mut_slice(&mut self) -> &mut [u8] {
+    pub fn as_mut_slice(&mut self) -> &mut [u8] {
         unsafe { std::slice::from_raw_parts_mut(self.ptr, self.len) }
     }
 }
@@ -44,7 +44,7 @@ impl Drop for AlignedBuffer {
 }
 
 #[repr(C)]
-struct SgIoHdr {
+pub struct SgIoHdr {
     interface_id: i32,
     dxfer_direction: i32,
     cmd_len: u8,
@@ -405,4 +405,178 @@ unsafe fn ioctl(fd: i32, request: u64, arg: *mut SgIoHdr) -> i32 {
         fn ioctl(fd: i32, request: u64, ...) -> i32;
     }
     ioctl(fd, request, arg)
+}
+
+/// Maximum number of outstanding commands per `/dev/sg*` file descriptor
+/// (`SG_MAX_QUEUE` in the sg v3 driver). A further `write()` fails with EDOM.
+pub const SG_MAX_QUEUE_PER_FD: usize = 16;
+
+/// One SCSI command slot for the asynchronous sg interface. It owns the CDB and
+/// sense buffer, so it must stay alive (and not move) from `submit` until the
+/// matching completion has been reaped. Keep it boxed.
+pub struct SgCmd {
+    hdr: SgIoHdr,
+    cdb: [u8; 16],
+    sense: [u8; 32],
+}
+
+impl SgCmd {
+    pub fn new() -> Box<Self> {
+        // SAFETY: SgIoHdr is plain old data; all-zero is a valid value.
+        Box::new(Self {
+            hdr: unsafe { std::mem::zeroed() },
+            cdb: [0; 16],
+            sense: [0; 32],
+        })
+    }
+
+    pub fn sense(&self) -> &[u8] {
+        &self.sense[..usize::from(self.hdr.sb_len_wr).min(self.sense.len())]
+    }
+}
+
+/// Build a READ(16)/WRITE(16) CDB. `lba` and `blocks` count device (528-byte) blocks.
+pub fn rw16_cdb(write: bool, lba: u64, blocks: u32, fua: bool) -> [u8; 16] {
+    let mut cdb = [0u8; 16];
+    cdb[0] = if write { 0x8a } else { 0x88 };
+    cdb[1] = if fua { 0x08 } else { 0 };
+    cdb[2..10].copy_from_slice(&lba.to_be_bytes());
+    cdb[10..14].copy_from_slice(&blocks.to_be_bytes());
+    cdb
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct SgDone {
+    pub tag: u32,
+    pub status: u8,
+    pub host_status: u16,
+    pub driver_status: u16,
+    pub resid: i32,
+    /// Command duration measured by the sg driver, in milliseconds.
+    pub duration_ms: u32,
+}
+
+impl SgDone {
+    pub fn is_ok(&self) -> bool {
+        self.status == 0 && self.host_status == 0 && self.driver_status == 0 && self.resid == 0
+    }
+}
+
+/// Non-blocking sg v3 interface: `write()` queues a command, `read()` returns
+/// a finished one, and the descriptor is pollable. At most
+/// [`SG_MAX_QUEUE_PER_FD`] commands may be outstanding per instance; open the
+/// device several times for deeper queues.
+pub struct SgAsync {
+    file: File,
+}
+
+impl SgAsync {
+    pub fn open(path: &str) -> io::Result<Self> {
+        use std::os::unix::fs::OpenOptionsExt;
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(libc_o_nonblock())
+            .open(path)?;
+        Ok(Self { file })
+    }
+
+    pub fn raw_fd(&self) -> i32 {
+        self.file.as_raw_fd()
+    }
+
+    /// Queue a command. `data` must stay valid until the completion is reaped.
+    #[allow(clippy::too_many_arguments)]
+    pub fn submit(
+        &self,
+        cmd: &mut SgCmd,
+        cdb: [u8; 16],
+        direction: SgDirection,
+        data: *mut u8,
+        len: usize,
+        tag: u32,
+        timeout_ms: u32,
+    ) -> io::Result<()> {
+        cmd.cdb = cdb;
+        cmd.hdr = SgIoHdr {
+            interface_id: i32::from(b'S'),
+            dxfer_direction: match direction {
+                SgDirection::FromDevice => SG_DXFER_FROM_DEV,
+                SgDirection::ToDevice => SG_DXFER_TO_DEV,
+                SgDirection::None => SG_DXFER_NONE,
+            },
+            cmd_len: 16,
+            mx_sb_len: cmd.sense.len() as u8,
+            iovec_count: 0,
+            dxfer_len: len as u32,
+            dxferp: data.cast(),
+            cmdp: cmd.cdb.as_mut_ptr(),
+            sbp: cmd.sense.as_mut_ptr(),
+            timeout: timeout_ms,
+            flags: 0,
+            pack_id: tag as i32,
+            usr_ptr: tag as usize as *mut std::ffi::c_void,
+            status: 0,
+            masked_status: 0,
+            msg_status: 0,
+            sb_len_wr: 0,
+            host_status: 0,
+            driver_status: 0,
+            resid: 0,
+            duration: 0,
+            info: 0,
+        };
+        let size = std::mem::size_of::<SgIoHdr>();
+        let written = unsafe { write(self.raw_fd(), (&cmd.hdr as *const SgIoHdr).cast(), size) };
+        if written < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if written as usize != size {
+            return Err(io::Error::other("short write to sg device"));
+        }
+        Ok(())
+    }
+
+    /// Fetch one finished command, or `None` if nothing has completed yet.
+    pub fn reap(&self) -> io::Result<Option<SgDone>> {
+        // SAFETY: plain old data, overwritten by the kernel on success.
+        let mut hdr: SgIoHdr = unsafe { std::mem::zeroed() };
+        let size = std::mem::size_of::<SgIoHdr>();
+        let got = unsafe { read(self.raw_fd(), (&mut hdr as *mut SgIoHdr).cast(), size) };
+        if got < 0 {
+            let error = io::Error::last_os_error();
+            return if error.kind() == io::ErrorKind::WouldBlock {
+                Ok(None)
+            } else {
+                Err(error)
+            };
+        }
+        if got as usize != size {
+            return Err(io::Error::other("short read from sg device"));
+        }
+        Ok(Some(SgDone {
+            tag: hdr.usr_ptr as usize as u32,
+            status: hdr.status,
+            host_status: hdr.host_status,
+            driver_status: hdr.driver_status,
+            resid: hdr.resid,
+            duration_ms: hdr.duration,
+        }))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SgDirection {
+    FromDevice,
+    ToDevice,
+    None,
+}
+
+fn libc_o_nonblock() -> i32 {
+    0o4000 // O_NONBLOCK on Linux
+}
+
+unsafe extern "C" {
+    fn write(fd: i32, buf: *const std::ffi::c_void, count: usize) -> isize;
+    fn read(fd: i32, buf: *mut std::ffi::c_void, count: usize) -> isize;
 }
