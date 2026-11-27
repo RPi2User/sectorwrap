@@ -235,6 +235,13 @@ path without any translation as the baseline for these numbers.
 To develop without the real disk, `scripts/sd528-debug/` builds a
 `scsi_debug` variant that emulates a 528-byte SCSI disk.
 
+## Research notes and measurements
+
+- [research-528-byte-sectors.md](research-528-byte-sectors.md) – why 528-byte drives need a
+  translation layer, the options that were considered, and the lab journal.
+- [measurements/analysis.ipynb](measurements/analysis.ipynb) – all measurement series
+  (real SSD and emulator, old and new implementations) in one notebook.
+
 ## License
 
 The project is released under GPL-3.0-or-later. Source files carry the SPDX
