@@ -919,6 +919,7 @@ version = "0.1.0"
 dependencies = [
  "clap",
  "env_logger",
+ "io-uring",
  "libc",
  "libublk",
  "log",

@@ -537,6 +537,47 @@ impl SgAsync {
         Ok(())
     }
 
+    /// READ CAPACITY(16): `(blocks, block_size)`. Waits for the single command by polling.
+    pub fn read_capacity16(&self) -> io::Result<(u64, u32)> {
+        let mut cmd = SgCmd::new();
+        let mut cdb = [0u8; 16];
+        cdb[0] = 0x9e;
+        cdb[1] = 0x10;
+        cdb[10..14].copy_from_slice(&32u32.to_be_bytes());
+        let mut buf = AlignedBuffer::new(4096).map_err(|e| io::Error::other(e.to_string()))?;
+        self.submit(
+            &mut cmd,
+            cdb,
+            SgDirection::FromDevice,
+            buf.as_mut_slice().as_mut_ptr(),
+            32,
+            0,
+            10_000,
+        )?;
+        let started = std::time::Instant::now();
+        loop {
+            if let Some(done) = self.reap()? {
+                if !done.is_ok() {
+                    return Err(io::Error::other(format!(
+                        "READ CAPACITY(16) failed: {done:?}"
+                    )));
+                }
+                break;
+            }
+            if started.elapsed() > std::time::Duration::from_secs(10) {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "READ CAPACITY(16) timed out",
+                ));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        let b = buf.as_mut_slice();
+        let last = u64::from_be_bytes(b[0..8].try_into().unwrap());
+        let size = u32::from_be_bytes(b[8..12].try_into().unwrap());
+        Ok((last.saturating_add(1), size))
+    }
+
     /// Fetch one finished command, or `None` if nothing has completed yet.
     pub fn reap(&self) -> io::Result<Option<SgDone>> {
         // SAFETY: plain old data, overwritten by the kernel on success.

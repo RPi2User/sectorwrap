@@ -61,43 +61,6 @@ struct Stats {
     latencies_us: Vec<u32>,
 }
 
-fn capacity(dev: &SgAsync) -> Result<(u64, u32), String> {
-    // READ CAPACITY(16) is tiny; do it through a blocking wait on the async interface.
-    let mut cmd = SgCmd::new();
-    let mut cdb = [0u8; 16];
-    cdb[0] = 0x9e;
-    cdb[1] = 0x10;
-    cdb[10..14].copy_from_slice(&32u32.to_be_bytes());
-    let mut buf = AlignedBuffer::new(4096).map_err(|e| e.to_string())?;
-    dev.submit(
-        &mut cmd,
-        cdb,
-        SgDirection::FromDevice,
-        buf.as_mut_slice().as_mut_ptr(),
-        32,
-        0,
-        10_000,
-    )
-    .map_err(|e| e.to_string())?;
-    let started = Instant::now();
-    loop {
-        if let Some(done) = dev.reap().map_err(|e| e.to_string())? {
-            if !done.is_ok() {
-                return Err(format!("READ CAPACITY failed: {done:?}"));
-            }
-            break;
-        }
-        if started.elapsed() > Duration::from_secs(10) {
-            return Err("READ CAPACITY timed out".into());
-        }
-        std::thread::sleep(Duration::from_millis(1));
-    }
-    let b = buf.as_mut_slice();
-    let last = u64::from_be_bytes(b[0..8].try_into().unwrap());
-    let size = u32::from_be_bytes(b[8..12].try_into().unwrap());
-    Ok((last + 1, size))
-}
-
 fn next_rand(state: &mut u64) -> u64 {
     // xorshift64*
     *state ^= *state >> 12;
@@ -227,7 +190,7 @@ fn main() {
         eprintln!("cannot open {}: {e}", args.device);
         std::process::exit(2);
     });
-    let (total, block_size) = capacity(&probe).unwrap_or_else(|e| {
+    let (total, block_size) = probe.read_capacity16().unwrap_or_else(|e| {
         eprintln!("{e}");
         std::process::exit(2);
     });

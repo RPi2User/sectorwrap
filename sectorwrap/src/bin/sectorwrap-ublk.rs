@@ -1,18 +1,36 @@
+//! ublk worker: exposes a 528-byte (or other tail-carrying) SCSI disk as a
+//! 512-byte block device.
+//!
+//! Every ublk request becomes exactly one SCSI command. The commands are sent
+//! through the non-blocking sg v3 interface and complete via `poll` on the sg
+//! descriptors inside the queue's own io_uring, so nothing in the queue thread
+//! ever blocks on the disk and the full ublk queue depth reaches the device.
+//! Each sg descriptor carries at most 16 commands, so a queue of depth D uses
+//! ceil(D / 16) descriptors; tag `t` always uses descriptor `t / 16`.
+
 use clap::Parser;
-use libublk::io::{BufDescList, UblkDev, UblkQueue};
+use io_uring::{opcode, types};
+use libublk::helpers::IoBuf;
+use libublk::io::{BufDescList, UblkDev, UblkIOCtx, UblkQueue};
 use libublk::{ctrl::UblkCtrl, BufDesc, UblkError, UblkFlags, UblkIORes};
-use sectorwrap_core::sgio::SgIoBackend;
-use sectorwrap_core::ublk::{RequestOp, UblkRequest, UblkTarget};
-use sectorwrap_core::{Backend, Geometry, MockBackend, SectorMapper};
+use sectorwrap_core::sgio::{
+    rw16_cdb, AlignedBuffer, SgAsync, SgCmd, SgDirection, SgDone, SG_MAX_QUEUE_PER_FD,
+};
+use sectorwrap_core::{Geometry, Protection, SectorError};
 use std::sync::Arc;
+
+/// `op` field of the user_data of our poll SQEs (any value that is not a ublk op).
+const OP_SG_POLL: u32 = 0x40;
+const SG_TIMEOUT_MS: u32 = 60_000;
+const MAX_RETRIES: u8 = 4;
 
 #[derive(Parser, Debug)]
 struct Args {
-    #[arg(long, help = "Real SCSI generic device, for example /dev/sg5")]
-    device: Option<String>,
+    #[arg(long, help = "SCSI generic device, for example /dev/sg5")]
+    device: String,
     #[arg(long, default_value_t = 528)]
     sector_size: usize,
-    #[arg(long)]
+    #[arg(long, help = "Expose only this many logical sectors")]
     sectors: Option<u64>,
     #[arg(long, default_value_t = -1)]
     id: i32,
@@ -22,245 +40,379 @@ struct Args {
     depth: u16,
     #[arg(
         long,
+        default_value_t = 512,
+        help = "Largest request in KiB of payload"
+    )]
+    max_io_kib: u32,
+    #[arg(
+        long,
         help = "Skip LBA/CRC validation on reads; writes remain protected"
     )]
     raw_payload: bool,
 }
 
-enum HardwareBackend {
-    Mock(MockBackend),
-    Sg(SgIoBackend),
+struct Config {
+    device: String,
+    geometry: Geometry,
+    raw_payload: bool,
+    depth: u16,
 }
 
-enum TargetFactory {
-    Mock {
-        geometry: Geometry,
-        sectors: usize,
-    },
-    Sg {
-        backend: Arc<SgIoBackend>,
-        raw_payload: bool,
-    },
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Idle,
+    Read,
+    Write,
+    Flush,
 }
 
-impl TargetFactory {
-    fn build(&self) -> Result<UblkTarget<HardwareBackend>, sectorwrap_core::SectorError> {
-        let backend = match self {
-            Self::Mock { geometry, sectors } => {
-                HardwareBackend::Mock(MockBackend::new(*geometry, *sectors))
-            }
-            Self::Sg {
-                backend,
-                raw_payload,
-            } => {
-                let mut backend = backend.try_clone()?;
-                backend.set_raw_payload(*raw_payload);
-                HardwareBackend::Sg(backend)
-            }
-        };
-        Ok(UblkTarget {
-            mapper: SectorMapper {
-                geometry: match self {
-                    Self::Mock { geometry, .. } => *geometry,
-                    Self::Sg { backend, .. } => backend.geometry(),
-                },
-                backend,
-            },
-        })
-    }
+struct Slot {
+    kind: Kind,
+    lba: u64,
+    blocks: u32,
+    retries: u8,
+    raw: AlignedBuffer,
+    cmd: Box<SgCmd>,
 }
 
-impl Backend for HardwareBackend {
-    fn read_sector(
-        &mut self,
-        lba: u64,
-        out: &mut [u8],
-    ) -> Result<(), sectorwrap_core::SectorError> {
-        match self {
-            Self::Mock(backend) => backend.read_sector(lba, out),
-            Self::Sg(backend) => backend.read_sector(lba, out),
-        }
-    }
-
-    fn write_sector(&mut self, lba: u64, data: &[u8]) -> Result<(), sectorwrap_core::SectorError> {
-        match self {
-            Self::Mock(backend) => backend.write_sector(lba, data),
-            Self::Sg(backend) => backend.write_sector(lba, data),
-        }
-    }
-
-    fn read_sectors(
-        &mut self,
-        lba: u64,
-        out: &mut [u8],
-        sector_bytes: usize,
-    ) -> Result<(), sectorwrap_core::SectorError> {
-        match self {
-            Self::Mock(backend) => backend.read_sectors(lba, out, sector_bytes),
-            Self::Sg(backend) => backend.read_sectors(lba, out, sector_bytes),
-        }
-    }
-
-    fn write_sectors(
-        &mut self,
-        lba: u64,
-        data: &[u8],
-        sector_bytes: usize,
-    ) -> Result<(), sectorwrap_core::SectorError> {
-        match self {
-            Self::Mock(backend) => backend.write_sectors(lba, data, sector_bytes),
-            Self::Sg(backend) => backend.write_sectors(lba, data, sector_bytes),
-        }
-    }
-
-    fn flush(&mut self) -> Result<(), sectorwrap_core::SectorError> {
-        match self {
-            Self::Mock(backend) => backend.flush(),
-            Self::Sg(backend) => backend.flush(),
-        }
-    }
+struct QueueState {
+    geometry: Geometry,
+    raw_payload: bool,
+    fds: Vec<SgAsync>,
+    slots: Vec<Slot>,
+    bufs: Vec<IoBuf<u8>>,
+    logged_errors: u32,
 }
 
-fn errno(error: &sectorwrap_core::SectorError) -> i32 {
+fn errno(error: &SectorError) -> i32 {
     match error {
-        sectorwrap_core::SectorError::Unaligned
-        | sectorwrap_core::SectorError::OutOfRange
-        | sectorwrap_core::SectorError::UnsupportedOperation => libc::EINVAL,
-        sectorwrap_core::SectorError::LbaMismatch { .. }
-        | sectorwrap_core::SectorError::CrcMismatch { .. }
-        | sectorwrap_core::SectorError::BadMagic { .. }
-        | sectorwrap_core::SectorError::InvalidSectorLength { .. }
-        | sectorwrap_core::SectorError::Io(_) => libc::EIO,
+        SectorError::Unaligned | SectorError::OutOfRange | SectorError::UnsupportedOperation => {
+            libc::EINVAL
+        }
+        _ => libc::EIO,
     }
 }
 
-fn queue_handler(qid: u16, dev: &UblkDev, factory: Arc<TargetFactory>) {
-    let mut target = match factory.build() {
-        Ok(target) => target,
-        Err(error) => {
-            eprintln!("cannot create backend for queue {qid}: {error}");
+/// Transient conditions worth a resubmit: BUSY, TASK SET FULL, UNIT ATTENTION,
+/// ABORTED COMMAND and a few host-side hiccups.
+fn is_transient(done: &SgDone, sense: &[u8]) -> bool {
+    let sense_key = match sense.first().map(|b| b & 0x7f) {
+        Some(0x70 | 0x71) if sense.len() > 2 => sense[2] & 0x0f,
+        Some(0x72 | 0x73) if sense.len() > 1 => sense[1] & 0x0f,
+        _ => 0,
+    };
+    match done.status {
+        0x08 | 0x28 => true,
+        0x02 => matches!(sense_key, 0x06 | 0x0b),
+        0 => matches!(done.host_status, 0x02 | 0x0b | 0x0d),
+        _ => false,
+    }
+}
+
+impl QueueState {
+    fn arm_poll(&self, q: &UblkQueue, fd_index: usize) {
+        let sqe = opcode::PollAdd::new(types::Fd(self.fds[fd_index].raw_fd()), libc::POLLIN as u32)
+            .build()
+            .user_data(UblkIOCtx::build_user_data(
+                fd_index as u16,
+                OP_SG_POLL,
+                0,
+                true,
+            ));
+        q.ublk_submit_sqe_sync(sqe).expect("arm sg poll");
+    }
+
+    fn complete(&mut self, q: &UblkQueue, tag: u16, result: Result<usize, i32>) {
+        self.slots[tag as usize].kind = Kind::Idle;
+        let res = match result {
+            Ok(bytes) => Ok(UblkIORes::Result(bytes as i32)),
+            Err(code) => Err(UblkError::OtherError(-code)),
+        };
+        q.complete_io_cmd_unified(tag, BufDesc::Slice(self.bufs[tag as usize].as_slice()), res)
+            .expect("complete ublk io");
+    }
+
+    fn submit(&mut self, q: &UblkQueue, tag: u16) {
+        let slot = &mut self.slots[tag as usize];
+        let (cdb, direction, len) = match slot.kind {
+            Kind::Read => (
+                rw16_cdb(false, slot.lba, slot.blocks, false),
+                SgDirection::FromDevice,
+                slot.blocks as usize * self.geometry.physical_bytes,
+            ),
+            Kind::Write => (
+                rw16_cdb(true, slot.lba, slot.blocks, false),
+                SgDirection::ToDevice,
+                slot.blocks as usize * self.geometry.physical_bytes,
+            ),
+            Kind::Flush => {
+                let mut cdb = [0u8; 16];
+                cdb[0] = 0x35; // SYNCHRONIZE CACHE(10)
+                (cdb, SgDirection::None, 0)
+            }
+            Kind::Idle => unreachable!(),
+        };
+        let data = slot.raw.as_mut_slice().as_mut_ptr();
+        let fd = tag as usize / SG_MAX_QUEUE_PER_FD;
+        if let Err(error) = self.fds[fd].submit(
+            &mut slot.cmd,
+            cdb,
+            direction,
+            data,
+            len,
+            u32::from(tag),
+            SG_TIMEOUT_MS,
+        ) {
+            eprintln!("sg submit failed (tag {tag}): {error}");
+            self.complete(q, tag, Err(libc::EIO));
+        }
+    }
+
+    fn start(&mut self, q: &UblkQueue, tag: u16) {
+        let iod = q.get_iod(tag);
+        let op = iod.op_flags & 0xff;
+        let lba = iod.start_sector;
+        let sectors = iod.nr_sectors as usize;
+        let slot = &mut self.slots[tag as usize];
+        slot.lba = lba;
+        slot.retries = 0;
+        slot.blocks = 0;
+        match op {
+            libublk::sys::UBLK_IO_OP_READ | libublk::sys::UBLK_IO_OP_WRITE => {
+                // ublk sectors are 512 bytes, which is exactly one payload unit
+                // of the 528-byte format: user LBA n is device LBA n.
+                if sectors == 0 || self.geometry.payload_bytes != 512 {
+                    return self.complete(q, tag, Err(libc::EINVAL));
+                }
+                slot.blocks = sectors as u32;
+                if op == libublk::sys::UBLK_IO_OP_WRITE {
+                    let data = &self.bufs[tag as usize].as_slice()[..sectors * 512];
+                    let raw =
+                        &mut slot.raw.as_mut_slice()[..sectors * self.geometry.physical_bytes];
+                    if let Err(error) = self.geometry.encode_run(lba, data, raw) {
+                        return self.complete(q, tag, Err(errno(&error)));
+                    }
+                    slot.kind = Kind::Write;
+                } else {
+                    slot.kind = Kind::Read;
+                }
+            }
+            libublk::sys::UBLK_IO_OP_FLUSH => slot.kind = Kind::Flush,
+            _ => return self.complete(q, tag, Err(libc::EOPNOTSUPP)),
+        }
+        self.submit(q, tag);
+    }
+
+    fn finish(&mut self, q: &UblkQueue, done: SgDone) {
+        let tag = done.tag as u16;
+        let kind = self.slots[tag as usize].kind;
+        if kind == Kind::Idle {
             return;
         }
-    };
-    let buffers = Arc::new(dev.alloc_queue_io_bufs());
-    let fetch_buffers = buffers.clone();
-    let handler = move |q: &UblkQueue, tag: u16, _io: &libublk::io::UblkIOCtx| {
-        let iod = q.get_iod(tag);
-        let bytes = (iod.nr_sectors << 9) as usize;
-        let offset = iod.start_sector << 9;
-        let op = match iod.op_flags & 0xff {
-            libublk::sys::UBLK_IO_OP_READ => RequestOp::Read,
-            libublk::sys::UBLK_IO_OP_WRITE => RequestOp::Write,
-            libublk::sys::UBLK_IO_OP_FLUSH => RequestOp::Flush,
-            _ => {
-                q.complete_io_cmd_unified(
-                    tag,
-                    BufDesc::Slice(fetch_buffers[tag as usize].as_slice()),
-                    Err(UblkError::OtherError(-libc::EINVAL)),
-                )
-                .unwrap();
-                return;
+        if !done.is_ok() {
+            let sense = self.slots[tag as usize].cmd.sense().to_vec();
+            if self.slots[tag as usize].retries < MAX_RETRIES && is_transient(&done, &sense) {
+                self.slots[tag as usize].retries += 1;
+                return self.submit(q, tag);
             }
+            if self.logged_errors < 10 {
+                self.logged_errors += 1;
+                let slot = &self.slots[tag as usize];
+                eprintln!(
+                    "SCSI error: lba {} blocks {} status {:#x} host {:#x} driver {:#x} resid {} sense {:02x?}",
+                    slot.lba, slot.blocks, done.status, done.host_status, done.driver_status,
+                    done.resid, sense
+                );
+            }
+            return self.complete(q, tag, Err(libc::EIO));
+        }
+        let slot = &mut self.slots[tag as usize];
+        let sectors = slot.blocks as usize;
+        if kind == Kind::Read {
+            let physical = self.geometry.physical_bytes;
+            let payload = self.geometry.payload_bytes;
+            let raw = &slot.raw.as_mut_slice()[..sectors * physical];
+            let out = &mut self.bufs[tag as usize].as_mut_slice()[..sectors * payload];
+            let result = if self.raw_payload || self.geometry.protection == Protection::None {
+                for (src, dst) in raw
+                    .chunks_exact(physical)
+                    .zip(out.chunks_exact_mut(payload))
+                {
+                    dst.copy_from_slice(&src[..payload]);
+                }
+                Ok(())
+            } else {
+                self.geometry.decode_run(slot.lba, raw, out)
+            };
+            if let Err(error) = result {
+                if self.logged_errors < 10 {
+                    self.logged_errors += 1;
+                    eprintln!("read verification failed: {error}");
+                }
+                return self.complete(q, tag, Err(errno(&error)));
+            }
+        }
+        let bytes = if kind == Kind::Flush {
+            0
+        } else {
+            sectors * 512
         };
-        let buffer = &fetch_buffers[tag as usize];
-        // libublk owns the queue buffer for the duration of this callback.
-        // Its safe immutable view is converted only for READ completion.
-        let slice =
-            unsafe { std::slice::from_raw_parts_mut(buffer.as_slice().as_ptr() as *mut u8, bytes) };
-        let result = target
-            .handle(UblkRequest {
-                op,
-                offset,
-                data: slice,
-            })
-            .map(|_| bytes as i32)
-            .map_err(|e| UblkError::OtherError(-errno(&e)));
-        q.complete_io_cmd_unified(
-            tag,
-            BufDesc::Slice(fetch_buffers[tag as usize].as_slice()),
-            result.map(UblkIORes::Result),
-        )
+        self.complete(q, tag, Ok(bytes));
+    }
+
+    fn on_event(&mut self, q: &UblkQueue, tag: u16, io: &UblkIOCtx) {
+        if io.is_tgt_io() {
+            let fd_index = tag as usize;
+            loop {
+                match self.fds[fd_index].reap() {
+                    Ok(Some(done)) => self.finish(q, done),
+                    Ok(None) => break,
+                    Err(error) => {
+                        eprintln!("sg reap failed: {error}");
+                        break;
+                    }
+                }
+            }
+            if io.result() >= 0 {
+                self.arm_poll(q, fd_index);
+            }
+        } else {
+            self.start(q, tag);
+        }
+    }
+}
+
+fn queue_handler(qid: u16, dev: &UblkDev, config: Arc<Config>) {
+    let depth = usize::from(config.depth);
+    let fd_count = depth.div_ceil(SG_MAX_QUEUE_PER_FD);
+    let fds: Vec<SgAsync> = (0..fd_count)
+        .map(|_| SgAsync::open(&config.device).expect("open sg device"))
+        .collect();
+    let max_io = dev.dev_info.max_io_buf_bytes as usize;
+    let raw_len = max_io / config.geometry.payload_bytes * config.geometry.physical_bytes;
+    let slots = (0..depth)
+        .map(|_| Slot {
+            kind: Kind::Idle,
+            lba: 0,
+            blocks: 0,
+            retries: 0,
+            raw: AlignedBuffer::new(raw_len).expect("raw buffer"),
+            cmd: SgCmd::new(),
+        })
+        .collect();
+    let bufs = dev.alloc_queue_io_bufs();
+    let queue = UblkQueue::new(qid, dev)
+        .unwrap()
+        .submit_fetch_commands_unified(BufDescList::Slices(Some(&bufs)))
         .unwrap();
+    let mut state = QueueState {
+        geometry: config.geometry,
+        raw_payload: config.raw_payload,
+        fds,
+        slots,
+        bufs,
+        logged_errors: 0,
     };
-    UblkQueue::new(qid, dev)
-        .unwrap()
-        .submit_fetch_commands_unified(BufDescList::Slices(Some(&buffers)))
-        .unwrap()
-        .wait_and_handle_io(handler);
+    for fd_index in 0..fd_count {
+        state.arm_poll(&queue, fd_index);
+    }
+    queue.wait_and_handle_io(move |q: &UblkQueue, tag: u16, io: &UblkIOCtx| {
+        state.on_event(q, tag, io)
+    });
+}
+
+/// Largest single transfer the SCSI midlayer accepts for this device, in bytes.
+fn max_transfer_bytes(device: &str) -> Option<usize> {
+    let name = device.rsplit('/').next()?;
+    let base = format!("/sys/class/scsi_generic/{name}/device/block");
+    for entry in std::fs::read_dir(base).ok()?.flatten() {
+        let path = entry.path().join("queue/max_sectors_kb");
+        if let Ok(text) = std::fs::read_to_string(path) {
+            return text.trim().parse::<usize>().ok().map(|kib| kib * 1024);
+        }
+    }
+    None
+}
+
+fn fail(message: String) -> ! {
+    eprintln!("{message}");
+    std::process::exit(2);
 }
 
 fn main() {
     env_logger::init();
     let args = Args::parse();
-    let geometry = Geometry::for_sector_size(args.sector_size).unwrap_or_else(|e| {
-        eprintln!("invalid sector geometry: {e}");
-        std::process::exit(2);
+    let geometry = Geometry::for_sector_size(args.sector_size)
+        .unwrap_or_else(|e| fail(format!("invalid sector geometry: {e}")));
+    if args.depth == 0 || args.queues == 0 {
+        fail("--depth and --queues must be greater than zero".into());
+    }
+    let probe = SgAsync::open(&args.device)
+        .unwrap_or_else(|e| fail(format!("cannot open {}: {e}", args.device)));
+    let (capacity, block_size) = probe
+        .read_capacity16()
+        .unwrap_or_else(|e| fail(format!("cannot read capacity from {}: {e}", args.device)));
+    drop(probe);
+    if block_size as usize != geometry.physical_bytes {
+        fail(format!(
+            "device reports {block_size}-byte sectors, but --sector-size is {}",
+            geometry.physical_bytes
+        ));
+    }
+    let sectors = args.sectors.unwrap_or(capacity);
+    if sectors > capacity {
+        fail(format!(
+            "--sectors exceeds the device capacity ({capacity})"
+        ));
+    }
+    // Keep one request within the midlayer's transfer limit (528 raw bytes per 512 payload bytes).
+    let mut max_payload = args.max_io_kib as usize * 1024;
+    if let Some(limit) = max_transfer_bytes(&args.device) {
+        max_payload = max_payload.min(limit / geometry.physical_bytes * geometry.payload_bytes);
+    }
+    let max_payload = max_payload / 4096 * 4096;
+    if max_payload == 0 {
+        fail("transfer limit of the device is below 4 KiB".into());
+    }
+    eprintln!(
+        "WARNING: writes through this ublk device modify {}; \
+         do not use the underlying device simultaneously",
+        args.device
+    );
+    eprintln!(
+        "{} sectors x {} B -> {} MiB exposed, max request {} KiB, {} queues x depth {} ({} sg fds each)",
+        sectors,
+        block_size,
+        (sectors * geometry.payload_bytes as u64) >> 20,
+        max_payload / 1024,
+        args.queues,
+        args.depth,
+        usize::from(args.depth).div_ceil(SG_MAX_QUEUE_PER_FD)
+    );
+    let config = Arc::new(Config {
+        device: args.device.clone(),
+        geometry,
+        raw_payload: args.raw_payload,
+        depth: args.depth,
     });
-    let (factory, sectors) = if let Some(path) = args.device.as_deref() {
-        let mut backend = SgIoBackend::open(path, geometry).unwrap_or_else(|e| {
-            eprintln!("cannot open SG_IO device {path}: {e}");
-            std::process::exit(2);
-        });
-        let (capacity, block_size) = backend.capacity().unwrap_or_else(|e| {
-            eprintln!("cannot read capacity from {path}: {e}");
-            std::process::exit(2);
-        });
-        if block_size != geometry.physical_bytes {
-            eprintln!(
-                "device reports {block_size}-byte sectors, but --sector-size is {}",
-                geometry.physical_bytes
-            );
-            std::process::exit(2);
-        }
-        let sectors = args.sectors.unwrap_or(capacity);
-        if sectors > capacity {
-            eprintln!("--sectors exceeds the device capacity ({capacity})");
-            std::process::exit(2);
-        }
-        eprintln!(
-            "WARNING: writes through this ublk device modify {path}; \
-             do not use the underlying device simultaneously"
-        );
-        (
-            Arc::new(TargetFactory::Sg {
-                backend: Arc::new(backend),
-                raw_payload: args.raw_payload,
-            }),
-            sectors,
-        )
-    } else {
-        let sectors = args.sectors.unwrap_or(1024);
-        let sector_count = usize::try_from(sectors).unwrap_or_else(|_| {
-            eprintln!("--sectors is too large for the mock backend");
-            std::process::exit(2);
-        });
-        (
-            Arc::new(TargetFactory::Mock {
-                geometry,
-                sectors: sector_count,
-            }),
-            sectors,
-        )
-    };
     let ctrl = UblkCtrl::new(
         Some("sectorwrap".to_owned()),
         args.id,
-        args.queues as u32,
-        args.depth as u32,
-        1024 * 1024,
+        u32::from(args.queues),
+        u32::from(args.depth),
+        max_payload as u32,
         0,
         0,
         UblkFlags::UBLK_DEV_F_ADD_DEV,
     )
     .expect("create ublk control");
     let size = geometry.payload_bytes as u64 * sectors;
-    let factory_for_queues = factory.clone();
     ctrl.run_target(
         move |dev| {
             dev.set_default_params(size);
             Ok(())
         },
-        move |qid, dev| queue_handler(qid, dev, factory_for_queues.clone()),
+        move |qid, dev| queue_handler(qid, dev, config.clone()),
         |_ctrl| {},
     )
     .expect("run ublk target");

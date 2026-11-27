@@ -284,8 +284,8 @@ sudo fio --name=native-rand --filename=/dev/sg5 --ioengine=sg --rw=randread \
 
 ## 8. Reihenfolge / nächste Schritte
 
-1. [ ] **A:** Umformatieren auf 512 versuchen (`sg_format`, SeaChest, SED-Status prüfen)
-2. [ ] **Basismessung** mit fio `--ioengine=sg` (Abschnitt 7), Portverkabelung prüfen
+1. [x] **A:** entfällt – Umformatieren auf 512 ist nicht möglich
+2. [ ] **Basismessung im Lab** (`scripts/bench-native.sh`, im Emulator bereits getestet) mit fio `--ioengine=sg` (Abschnitt 7), Portverkabelung prüfen
 3. [ ] **C:** Kernelmodul-Gerüst: Anbindung über `attach=H:C:T:L`, blk-mq-Setup,
        `queue_rq`, Completion mit CRC32C-Prüfung
 4. [ ] Trailer-Format v2 (CRC32C, Null-Konvention) festlegen; Mock-Backend/Tests in
@@ -318,6 +318,39 @@ Bauanleitung: `scripts/sd528-debug/README.md`.
   nicht mehr unterstützt (Tail zu klein für Trailer).
 - Zuerst Ansatz D (ublk, asynchron), weil ein Fehler im Userspace die Maschine
   nicht gefährdet. Ansatz C (Kernelmodul) nur, wenn D das Ziel verfehlt.
+
+### 2026-11-27 – Asynchroner ublk-Worker (Ansatz D, erster Stand)
+
+**Umsetzung:** ein ublk-Request = ein SCSI-Befehl; Absenden per
+nicht-blockierendem sg-v3-`write()`, Completion per `IORING_OP_POLL_ADD` auf dem
+sg-Deskriptor in derselben io_uring wie ublk. Kein Thread blockiert auf der
+Platte. Pro Deskriptor höchstens 16 offene Befehle (`SG_MAX_QUEUE`, ein 17. `write()`
+liefert EDOM – das ist auch der fio-Fehler), daher `depth/16` Deskriptoren pro
+Queue. Kopie pro Request: Encode/Decode samt CRC32C in Puffer pro Tag.
+
+**Messung im Emulator** (VM, 4 vCPU, RAM-Medium mit 150 µs künstlicher
+Befehlslatenz, `ndelay=150000`; CPU-gebunden, nur als Anhaltspunkt für den
+*Software*-Overhead, nicht für die SSD). „nativ“ = `sectorwrap-bench` direkt auf
+`/dev/sg1`, „ublk“ = fio (io_uring, direct) auf `/dev/ublkbN`, Nutzdaten-MB/s:
+
+| Last | nativ | ublk | ublk/nativ |
+|---|---:|---:|---:|
+| 4K randread, QD1 | 26,4 | 24,6 | 92 % |
+| 4K randread, QD32 | 458,8 | 343 | 75 % |
+| 4K randread, QD32, 4 Jobs | 1360,9 | 1067 | 78 % |
+| 128K read, QD16 | 2023,6 | 1336 | 66 % |
+| 128K read, QD16, 4 Jobs | 5447 | 3248 | 60 % |
+| 512K read, QD16 | 933,7 | 750 | 80 % |
+| 4K randwrite, QD32 | 482,8 | 361 | 75 % |
+| 128K write, QD16 | 2053,3 | 1346 | 66 % |
+
+Das liegt bereits im Zielkorridor (Verlust 8–40 %), obwohl Emulator, fio und
+ublk-Queues sich vier vCPUs teilen. Die alte synchrone Version erreichte auf
+echter Hardware 0,2–5 %. **Ausstehend:** Wiederholung auf der echten SSD im Lab;
+dort begrenzt das 6G-SAS (≈ 550–600 MB/s je Port) den Durchsatz, der relative
+Overhead dürfte deshalb kleiner ausfallen. Datenintegrität: fio `--verify=crc32c`
+(512 MiB Random-Write, vollständig zurückgelesen) und ext4 mkfs/mount/cp/cmp
+fehlerfrei.
 
 ## Quellen
 

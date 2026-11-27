@@ -220,13 +220,20 @@ stages only, pass a comma-separated list such as
 Use `--runs 3` for repeated samples per stage; the CSV records the run
 number and computes aggregate throughput from the actual fio runtime.
 
-The ublk worker now batches all logical sectors from one request into a
-single SG_IO transfer covering the required physical groups, and each ublk
-queue owns an independent SG_IO file descriptor. This removes the previous
-global backend lock and avoids repeating a physical 4224-byte read for every
-528-byte logical sector. The worker request limit is 1 MiB. Raw-payload mode
-is intended for read benchmarking and intentionally does not validate LBA or
-CRC metadata on reads.
+The ublk worker maps every ublk request to exactly one READ(16)/WRITE(16)
+(user LBA n is device LBA n; there is no read-modify-write with 528-byte
+sectors). Commands go out through the non-blocking sg v3 interface and finish
+via `poll` on the sg descriptors inside the queue's own io_uring, so the full
+ublk queue depth reaches the disk. sg v3 allows 16 outstanding commands per
+descriptor, so each queue opens `depth / 16` descriptors. The request limit is
+512 KiB of payload (`--max-io-kib`), capped by the device's `max_sectors_kb`.
+`--raw-payload` skips validation on reads and is only meant for benchmarking.
+
+`sectorwrap-bench` and `scripts/bench-native.sh` measure the same READ(16)
+path without any translation as the baseline for these numbers.
+
+To develop without the real disk, `scripts/sd528-debug/` builds a
+`scsi_debug` variant that emulates a 528-byte SCSI disk.
 
 ## License
 
