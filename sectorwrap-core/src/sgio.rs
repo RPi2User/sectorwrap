@@ -75,6 +75,31 @@ pub struct SgIoBackend {
     timeout_ms: u32,
     blocks_per_physical: u32,
     raw_payload: bool,
+    /// Logical block provisioning enabled (LBPME) and deallocated blocks read as zero (LBPRZ),
+    /// from READ CAPACITY(16).
+    lbpme: bool,
+    lbprz: bool,
+}
+
+/// How [`SgIoBackend::format`] zeroed the device.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FormatMethod {
+    /// WRITE SAME(16) with UNMAP: the drive deallocates the blocks and reads them back as zeros.
+    WriteSameUnmap,
+    /// WRITE SAME(16) of one zero block: the drive writes the zeros itself.
+    WriteSame,
+    /// WRITE(16) commands carrying zero data.
+    Write,
+}
+
+impl std::fmt::Display for FormatMethod {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::WriteSameUnmap => "WRITE SAME(16) with UNMAP",
+            Self::WriteSame => "WRITE SAME(16)",
+            Self::Write => "WRITE(16) of zero data",
+        })
+    }
 }
 
 impl SgIoBackend {
@@ -86,6 +111,8 @@ impl SgIoBackend {
             timeout_ms: 60_000,
             blocks_per_physical: 1,
             raw_payload: false,
+            lbpme: false,
+            lbprz: false,
         })
     }
 
@@ -100,6 +127,8 @@ impl SgIoBackend {
         let block_size = u32::from_be_bytes(response[8..12].try_into().unwrap()) as usize;
         let exponent = response[13] & 0x0f;
         self.blocks_per_physical = 1u32 << exponent;
+        self.lbpme = response[14] & 0x80 != 0;
+        self.lbprz = response[14] & 0x40 != 0;
         Ok((
             last_lba.checked_add(1).ok_or(SectorError::OutOfRange)?,
             block_size,
@@ -113,6 +142,8 @@ impl SgIoBackend {
             timeout_ms: self.timeout_ms,
             blocks_per_physical: self.blocks_per_physical,
             raw_payload: self.raw_payload,
+            lbpme: self.lbpme,
+            lbprz: self.lbprz,
         })
     }
 
@@ -124,31 +155,149 @@ impl SgIoBackend {
         self.raw_payload = enabled;
     }
 
-    pub fn format(&mut self, sectors: u64) -> Result<(), SectorError> {
-        let payload = vec![0u8; self.geometry.payload_bytes];
+    /// Format the first `sectors` logical blocks by zeroing them: sectorwrap reads an all-zero
+    /// block as unwritten (zero payload), so a zeroed device is an empty protected device.
+    ///
+    /// Call [`capacity`](Self::capacity) first. The fastest method the drive supports is used:
+    /// WRITE SAME(16) with UNMAP if deallocated blocks read as zeros, otherwise WRITE SAME(16)
+    /// of a zero block, otherwise ordinary zero WRITEs. A sample of blocks spread over the range
+    /// is read back and must be zero.
+    pub fn format(&mut self, sectors: u64) -> Result<FormatMethod, SectorError> {
         let group = u64::from(self.blocks_per_physical);
-        if !sectors.is_multiple_of(group) {
+        if sectors == 0 || !sectors.is_multiple_of(group) {
             return Err(SectorError::Unaligned);
         }
+        let limits = self.inquiry_vpd(0xb0);
+        let field = |range: std::ops::Range<usize>| -> u64 {
+            limits
+                .as_deref()
+                .and_then(|page| page.get(range))
+                .map(|bytes| {
+                    bytes
+                        .iter()
+                        .fold(0u64, |value, b| value << 8 | u64::from(*b))
+                })
+                .unwrap_or(0)
+        };
+        let max_unmap = field(20..24);
+        let max_write_same = field(36..44);
+        let write_same_unmap = self.lbpme
+            && self.lbprz
+            && self
+                .inquiry_vpd(0xb2)
+                .and_then(|page| page.get(5).copied())
+                .is_some_and(|flags| flags & 0x40 != 0);
+
+        let mut methods = Vec::new();
+        if write_same_unmap {
+            methods.push(FormatMethod::WriteSameUnmap);
+        }
+        methods.extend([FormatMethod::WriteSame, FormatMethod::Write]);
+        let chunk = |method: FormatMethod| -> u64 {
+            let limit = match method {
+                FormatMethod::WriteSameUnmap => [max_unmap, max_write_same, 0x8_0000]
+                    .into_iter()
+                    .filter(|value| *value > 0)
+                    .min()
+                    .unwrap(),
+                FormatMethod::WriteSame => [max_write_same, 0x8_0000]
+                    .into_iter()
+                    .filter(|value| *value > 0)
+                    .min()
+                    .unwrap(),
+                FormatMethod::Write => 2048,
+            };
+            (limit / group * group).max(group)
+        };
+
         let counter_width = sectors.to_string().len();
+        let mut chosen = 0;
         let mut lba = 0;
+        let mut last_report = std::time::Instant::now();
         while lba < sectors {
-            let count = (sectors - lba).min(group);
-            let mut data =
-                Vec::with_capacity(usize::try_from(count).unwrap() * self.geometry.physical_bytes);
-            for offset in 0..count {
-                data.extend_from_slice(&self.geometry.encode_sector(lba + offset, &payload)?);
+            let method = methods[chosen];
+            let count = (sectors - lba).min(chunk(method));
+            match self.zero_range(method, lba, count) {
+                Ok(()) => lba += count,
+                Err(error) if lba == 0 && chosen + 1 < methods.len() => {
+                    eprintln!("{method} not usable ({error}); trying the next method");
+                    chosen += 1;
+                    continue;
+                }
+                Err(error) => return Err(error),
             }
-            self.write_blocks(lba / group, 1, &data)?;
-            lba += count;
-            if lba % 65_536 == 0 || lba == sectors {
+            if last_report.elapsed() >= std::time::Duration::from_secs(1) || lba == sectors {
+                last_report = std::time::Instant::now();
                 let percent = lba as f64 * 100.0 / sectors as f64;
                 eprint!("\rFormatting: {lba:>counter_width$} / {sectors} ({percent:.1}%)");
                 io::stderr().flush()?;
             }
         }
         eprintln!();
-        self.flush()
+        self.flush()?;
+        self.verify_zeroed(sectors)?;
+        Ok(methods[chosen])
+    }
+
+    fn zero_range(
+        &mut self,
+        method: FormatMethod,
+        lba: u64,
+        count: u64,
+    ) -> Result<(), SectorError> {
+        let blocks = u32::try_from(count).map_err(|_| SectorError::OutOfRange)?;
+        let mut cdb = [0u8; 16];
+        cdb[2..10].copy_from_slice(&lba.to_be_bytes());
+        cdb[10..14].copy_from_slice(&blocks.to_be_bytes());
+        let data_blocks = match method {
+            FormatMethod::WriteSameUnmap | FormatMethod::WriteSame => {
+                cdb[0] = 0x93;
+                if method == FormatMethod::WriteSameUnmap {
+                    cdb[1] = 0x08;
+                }
+                1
+            }
+            FormatMethod::Write => {
+                cdb[0] = 0x8a;
+                usize::try_from(count).map_err(|_| SectorError::OutOfRange)?
+            }
+        };
+        let mut zeros = AlignedBuffer::new(data_blocks * self.geometry.physical_bytes)?;
+        self.command(&mut cdb, SG_DXFER_TO_DEV, Some(zeros.as_mut_slice()))
+    }
+
+    /// Read back the first and last physical block and 62 spread between them; all must be zero.
+    fn verify_zeroed(&mut self, sectors: u64) -> Result<(), SectorError> {
+        let group = u64::from(self.blocks_per_physical);
+        let groups = sectors / group;
+        let mut buffer = AlignedBuffer::new(self.geometry.physical_bytes * group as usize)?;
+        let samples = 64u64.min(groups);
+        for sample in 0..samples {
+            let index = if samples > 1 {
+                sample * (groups - 1) / (samples - 1)
+            } else {
+                0
+            };
+            self.read_blocks(index, 1, buffer.as_mut_slice())?;
+            if buffer.as_mut_slice().iter().any(|byte| *byte != 0) {
+                return Err(SectorError::Io(io::Error::other(format!(
+                    "format verification failed: block {} is not zero",
+                    index * group
+                ))));
+            }
+        }
+        Ok(())
+    }
+
+    /// INQUIRY for one vital product data page, or `None` if the drive does not return it.
+    fn inquiry_vpd(&mut self, page: u8) -> Option<Vec<u8>> {
+        let mut cdb = [0x12, 0x01, page, 0, 252, 0];
+        let mut buffer = AlignedBuffer::new(252).ok()?;
+        let resid = self
+            .transfer(&mut cdb, SG_DXFER_FROM_DEV, Some(buffer.as_mut_slice()))
+            .ok()?;
+        let data = &buffer.as_mut_slice()[..252usize.saturating_sub(resid)];
+        (data.len() >= 4 && data[1] == page).then(|| data.to_vec())
     }
 
     fn read_blocks(&mut self, lba: u64, count: u32, out: &mut [u8]) -> Result<(), SectorError> {
@@ -193,6 +342,22 @@ impl SgIoBackend {
         direction: i32,
         data: Option<&mut [u8]>,
     ) -> Result<(), SectorError> {
+        if self.transfer(cdb, direction, data)? != 0 && direction == SG_DXFER_FROM_DEV {
+            return Err(SectorError::Io(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "short SCSI data transfer",
+            )));
+        }
+        Ok(())
+    }
+
+    /// Run one command; returns the residual count (bytes not transferred).
+    fn transfer(
+        &mut self,
+        cdb: &mut [u8],
+        direction: i32,
+        data: Option<&mut [u8]>,
+    ) -> Result<usize, SectorError> {
         let mut sense = [0u8; 64];
         let (ptr, len) = data
             .map(|buffer| (buffer.as_mut_ptr(), buffer.len()))
@@ -231,13 +396,7 @@ impl SgIoBackend {
                 header.status, header.host_status, header.driver_status
             ))));
         }
-        if header.resid != 0 && direction == SG_DXFER_FROM_DEV {
-            return Err(SectorError::Io(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "short SCSI data transfer",
-            )));
-        }
-        Ok(())
+        Ok(usize::try_from(header.resid.max(0)).unwrap_or(0))
     }
 }
 
@@ -497,7 +656,29 @@ impl SgAsync {
         tag: u32,
         timeout_ms: u32,
     ) -> io::Result<()> {
-        cmd.cdb = cdb;
+        self.submit_cdb(cmd, &cdb, direction, data, len, tag, timeout_ms)
+    }
+
+    /// Like [`submit`](Self::submit), but sends the CDB with its own length (6, 10, 12 or 16 bytes).
+    #[allow(clippy::too_many_arguments)]
+    fn submit_cdb(
+        &self,
+        cmd: &mut SgCmd,
+        cdb: &[u8],
+        direction: SgDirection,
+        data: *mut u8,
+        len: usize,
+        tag: u32,
+        timeout_ms: u32,
+    ) -> io::Result<()> {
+        if cdb.is_empty() || cdb.len() > cmd.cdb.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "CDB length must be 1..=16",
+            ));
+        }
+        cmd.cdb = [0; 16];
+        cmd.cdb[..cdb.len()].copy_from_slice(cdb);
         cmd.hdr = SgIoHdr {
             interface_id: i32::from(b'S'),
             dxfer_direction: match direction {
@@ -505,7 +686,7 @@ impl SgAsync {
                 SgDirection::ToDevice => SG_DXFER_TO_DEV,
                 SgDirection::None => SG_DXFER_NONE,
             },
-            cmd_len: 16,
+            cmd_len: cdb.len() as u8,
             mx_sb_len: cmd.sense.len() as u8,
             iovec_count: 0,
             dxfer_len: len as u32,
@@ -537,45 +718,89 @@ impl SgAsync {
         Ok(())
     }
 
-    /// READ CAPACITY(16): `(blocks, block_size)`. Waits for the single command by polling.
-    pub fn read_capacity16(&self) -> io::Result<(u64, u32)> {
+    /// Send one command with a data-in phase and wait for it by polling. Use it only on a
+    /// descriptor with no other commands in flight. Returns the bytes the device transferred
+    /// (a short transfer is not an error).
+    pub fn command_in(&self, name: &str, cdb: &[u8], len: usize) -> io::Result<Vec<u8>> {
+        const TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
         let mut cmd = SgCmd::new();
-        let mut cdb = [0u8; 16];
-        cdb[0] = 0x9e;
-        cdb[1] = 0x10;
-        cdb[10..14].copy_from_slice(&32u32.to_be_bytes());
-        let mut buf = AlignedBuffer::new(4096).map_err(|e| io::Error::other(e.to_string()))?;
-        self.submit(
+        let mut buf = AlignedBuffer::new(len.max(1).next_multiple_of(SG_BUFFER_ALIGNMENT))
+            .map_err(|e| io::Error::other(e.to_string()))?;
+        self.submit_cdb(
             &mut cmd,
             cdb,
             SgDirection::FromDevice,
             buf.as_mut_slice().as_mut_ptr(),
-            32,
+            len,
             0,
-            10_000,
+            TIMEOUT.as_millis() as u32,
         )?;
         let started = std::time::Instant::now();
-        loop {
+        let done = loop {
             if let Some(done) = self.reap()? {
-                if !done.is_ok() {
-                    return Err(io::Error::other(format!(
-                        "READ CAPACITY(16) failed: {done:?}"
-                    )));
-                }
-                break;
+                break done;
             }
-            if started.elapsed() > std::time::Duration::from_secs(10) {
+            if started.elapsed() > TIMEOUT {
                 return Err(io::Error::new(
                     io::ErrorKind::TimedOut,
-                    "READ CAPACITY(16) timed out",
+                    format!("{name} timed out"),
                 ));
             }
             std::thread::sleep(std::time::Duration::from_millis(1));
+        };
+        if done.status != 0 || done.host_status != 0 || done.driver_status != 0 {
+            return Err(io::Error::other(format!(
+                "{name} failed: {done:?}, sense {:02x?}",
+                cmd.sense()
+            )));
         }
-        let b = buf.as_mut_slice();
+        let transferred = len.saturating_sub(usize::try_from(done.resid.max(0)).unwrap_or(0));
+        Ok(buf.as_mut_slice()[..transferred].to_vec())
+    }
+
+    /// READ CAPACITY(16): `(blocks, block_size)`.
+    pub fn read_capacity16(&self) -> io::Result<(u64, u32)> {
+        let mut cdb = [0u8; 16];
+        cdb[0] = 0x9e;
+        cdb[1] = 0x10;
+        cdb[10..14].copy_from_slice(&32u32.to_be_bytes());
+        let b = self.command_in("READ CAPACITY(16)", &cdb, 32)?;
+        if b.len() < 12 {
+            return Err(io::Error::other(
+                "READ CAPACITY(16) returned too little data",
+            ));
+        }
         let last = u64::from_be_bytes(b[0..8].try_into().unwrap());
         let size = u32::from_be_bytes(b[8..12].try_into().unwrap());
         Ok((last.saturating_add(1), size))
+    }
+
+    /// INQUIRY for one vital product data page.
+    pub fn inquiry_vpd(&self, page: u8) -> io::Result<Vec<u8>> {
+        let len: u16 = 252;
+        let [hi, lo] = len.to_be_bytes();
+        self.command_in("INQUIRY", &[0x12, 0x01, page, hi, lo, 0], usize::from(len))
+    }
+
+    /// State of the drive's volatile write cache (WCE bit of the caching mode page, current
+    /// values), or `None` if the drive does not report the page.
+    pub fn write_cache_enabled(&self) -> io::Result<Option<bool>> {
+        let len: u16 = 252;
+        let [hi, lo] = len.to_be_bytes();
+        // MODE SENSE(10), DBD=1, PC=0 (current), page 0x08 (caching), subpage 0
+        let data = self.command_in(
+            "MODE SENSE(10)",
+            &[0x5a, 0x08, 0x08, 0, 0, 0, 0, hi, lo, 0],
+            usize::from(len),
+        )?;
+        Ok(caching_wce(&data))
+    }
+
+    /// Identity of the logical unit, the same on every path to it (see [`device_identity`]).
+    pub fn identity(&self) -> Option<String> {
+        let vpd83 = self.inquiry_vpd(0x83).ok();
+        let vpd80 = self.inquiry_vpd(0x80).ok();
+        device_identity(vpd83.as_deref(), vpd80.as_deref())
     }
 
     /// Fetch one finished command, or `None` if nothing has completed yet.
@@ -615,6 +840,165 @@ pub enum SgDirection {
 
 fn libc_o_nonblock() -> i32 {
     0o4000 // O_NONBLOCK on Linux
+}
+
+/// WCE bit of the caching mode page (0x08) in a MODE SENSE(10) response, or `None` if the
+/// response does not contain that page.
+pub fn caching_wce(mode_sense10: &[u8]) -> Option<bool> {
+    let block_descriptors = usize::from(u16::from_be_bytes([
+        *mode_sense10.get(6)?,
+        *mode_sense10.get(7)?,
+    ]));
+    let page = mode_sense10.get(8 + block_descriptors..8 + block_descriptors + 3)?;
+    if page[0] & 0x3f != 0x08 {
+        return None;
+    }
+    Some(page[2] & 0x04 != 0)
+}
+
+/// Identity of a logical unit from its device identification page (VPD 0x83) or, failing
+/// that, its unit serial number page (VPD 0x80). Only designators associated with the logical
+/// unit are used, never those of a target port, so every path to a multi-ported drive yields
+/// the same value.
+pub fn device_identity(vpd83: Option<&[u8]>, vpd80: Option<&[u8]>) -> Option<String> {
+    let hex = |bytes: &[u8]| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
+    if let Some(page) = vpd83.filter(|p| p.len() >= 4 && p[1] == 0x83) {
+        let end = (4 + usize::from(u16::from_be_bytes([page[2], page[3]]))).min(page.len());
+        let mut best: Option<(u8, String)> = None;
+        let mut offset = 4;
+        while offset + 4 <= end {
+            let desc = &page[offset..];
+            let association = (desc[1] >> 4) & 0x03;
+            let designator_type = desc[1] & 0x0f;
+            let len = usize::from(desc[3]);
+            let Some(value) = desc.get(4..4 + len) else {
+                break;
+            };
+            if association == 0 {
+                // lower rank wins: NAA, then EUI-64, then SCSI name string
+                let candidate = match designator_type {
+                    3 => Some((0, format!("naa.{}", hex(value)))),
+                    2 => Some((1, format!("eui.{}", hex(value)))),
+                    8 => Some((
+                        2,
+                        String::from_utf8_lossy(value)
+                            .trim_end_matches('\0')
+                            .trim()
+                            .to_owned(),
+                    )),
+                    _ => None,
+                };
+                if let Some((rank, id)) = candidate {
+                    if !id.is_empty() && best.as_ref().is_none_or(|(r, _)| rank < *r) {
+                        best = Some((rank, id));
+                    }
+                }
+            }
+            offset += 4 + len;
+        }
+        if let Some((_, id)) = best {
+            return Some(id);
+        }
+    }
+    let page = vpd80.filter(|p| p.len() >= 4 && p[1] == 0x80)?;
+    let end = (4 + usize::from(u16::from_be_bytes([page[2], page[3]]))).min(page.len());
+    let serial = String::from_utf8_lossy(&page[4..end])
+        .trim_matches(|c: char| c == '\0' || c.is_whitespace())
+        .to_owned();
+    (!serial.is_empty()).then(|| format!("serial.{serial}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn caching_page_wce() {
+        // MODE SENSE(10) header (8 bytes, no block descriptors), caching page with WCE=1
+        let mut data = vec![0, 26, 0, 0x10, 0, 0, 0, 0, 0x88, 0x12, 0x04, 0];
+        data.resize(28, 0);
+        assert_eq!(caching_wce(&data), Some(true));
+        data[10] = 0x00;
+        assert_eq!(caching_wce(&data), Some(false));
+        // with an 8-byte block descriptor in front of the page
+        let mut with_bd = vec![0, 34, 0, 0, 0, 0, 0, 8];
+        with_bd.extend_from_slice(&[0; 8]);
+        with_bd.extend_from_slice(&[0x08, 0x12, 0x04]);
+        assert_eq!(caching_wce(&with_bd), Some(true));
+        // another page or a truncated response
+        assert_eq!(
+            caching_wce(&[0, 10, 0, 0, 0, 0, 0, 0, 0x0a, 0x0a, 0x04]),
+            None
+        );
+        assert_eq!(caching_wce(&[0, 6, 0, 0, 0, 0, 0, 0]), None);
+    }
+
+    fn descriptor(association: u8, designator_type: u8, value: &[u8]) -> Vec<u8> {
+        let mut d = vec![
+            0x01,
+            (association << 4) | designator_type,
+            0,
+            value.len() as u8,
+        ];
+        d.extend_from_slice(value);
+        d
+    }
+
+    fn vpd83(descriptors: &[Vec<u8>]) -> Vec<u8> {
+        let body: Vec<u8> = descriptors.concat();
+        let mut page = vec![0, 0x83];
+        page.extend_from_slice(&(body.len() as u16).to_be_bytes());
+        page.extend_from_slice(&body);
+        page
+    }
+
+    #[test]
+    fn identity_prefers_logical_unit_naa_over_port_designators() {
+        let lu = [0x50, 0x00, 0xc5, 0x00, 0x12, 0x34, 0x56, 0x78];
+        // port A and port B of the same drive: different target-port NAA, same LU NAA
+        let port_a = vpd83(&[
+            descriptor(1, 3, &[0x50, 0, 0, 0, 0, 0, 0, 0xa1]),
+            descriptor(0, 3, &lu),
+        ]);
+        let port_b = vpd83(&[
+            descriptor(1, 3, &[0x50, 0, 0, 0, 0, 0, 0, 0xb1]),
+            descriptor(0, 3, &lu),
+        ]);
+        let a = device_identity(Some(&port_a), None).unwrap();
+        assert_eq!(a, "naa.5000c50012345678");
+        assert_eq!(device_identity(Some(&port_b), None).unwrap(), a);
+        // EUI-64 only if there is no NAA
+        let eui = vpd83(&[descriptor(0, 2, &[1, 2, 3, 4, 5, 6, 7, 8])]);
+        assert_eq!(
+            device_identity(Some(&eui), None).unwrap(),
+            "eui.0102030405060708"
+        );
+        let both = vpd83(&[descriptor(0, 2, &[1; 8]), descriptor(0, 3, &lu)]);
+        assert_eq!(
+            device_identity(Some(&both), None).unwrap(),
+            "naa.5000c50012345678"
+        );
+    }
+
+    #[test]
+    fn identity_falls_back_to_serial_number() {
+        let only_port = vpd83(&[descriptor(1, 3, &[0x50; 8])]);
+        let serial = [&[0u8, 0x80, 0, 22][..], b"  ZAL163YC0000822150Z3"].concat();
+        assert_eq!(
+            device_identity(Some(&only_port), Some(&serial)).unwrap(),
+            "serial.ZAL163YC0000822150Z3"
+        );
+        assert_eq!(device_identity(None, None), None);
+        assert_eq!(device_identity(None, Some(&[0, 0x80, 0, 0])), None);
+        // truncated descriptor list does not panic
+        let mut broken = vpd83(&[descriptor(0, 3, &lu_bytes())]);
+        broken.truncate(9);
+        assert_eq!(device_identity(Some(&broken), None), None);
+    }
+
+    fn lu_bytes() -> [u8; 8] {
+        [0x50, 0, 0, 0, 0, 0, 0, 1]
+    }
 }
 
 unsafe extern "C" {

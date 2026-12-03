@@ -122,22 +122,49 @@ reports physical sector size, capacity, and active mappings. Native 512-byte
 devices are supported as passthrough mappings; they do not receive synthetic
 LBA/CRC metadata.
 
-`format` is destructive. It writes every physical sector with a zero payload
-and freshly generated protection data, then synchronizes the device cache. It
-requires an interactive `y` confirmation:
+`format` is destructive. It zeroes the drive, which sectorwrap reads as empty
+(see the protection layout): with WRITE SAME(16) and the UNMAP bit where the
+drive deallocates blocks and reads them back as zeros (LBPRZ), otherwise with
+WRITE SAME(16) of a zero block, otherwise with ordinary zero WRITEs. It then
+synchronizes the device cache and reads back 64 blocks spread over the range,
+which must be zero. A 1.6 TB SSD takes about 1.5 to 2.5 minutes. It requires
+an interactive `y` confirmation:
 
 ```text
 ! WARNING POTENTIAL DATA LOSS !
 Formatting Devices
    - /dev/sg0
+Every logical sector of every device will be zeroed.
 Confirm? (y/N)
 ```
 
 Use `--yes` only for explicitly controlled automation. Formatting is refused
 for native 512-byte devices and devices currently managed by sectorwrap. The
 current state file is `/run/sectorwrap/mappings`; it is updated atomically.
-`start` waits for the corresponding `/dev/ublkbN` node before reporting
-success, and `stop` waits for the worker to exit before removing the mapping.
+
+`start` and `format` identify a drive by its logical-unit designator (VPD page
+0x83, falling back to the serial number in page 0x80), not only by its path. A
+dual-ported SAS drive shows up as one `/dev/sgX` per port; a second path to a
+drive that is already mapped is refused, because two workers on one drive
+would overwrite each other's data.
+
+`start` loads `ublk_drv` if `/dev/ublk-control` is missing and waits for the
+corresponding `/dev/ublkbN` node before reporting success. The worker runs in
+its own session and writes its diagnostics to
+`/run/sectorwrap/worker-N.log`, so closing the terminal that started it does
+not affect it; if it fails to start, `start` prints the end of that log.
+
+`stop` sends SIGTERM. The worker then stops and deletes its ublk device before
+it exits, and `stop` waits until the kernel has released the device ID, so the
+same device can be started again at once. If the worker crashed or was killed,
+`stop` deletes the dead ublk device it left behind. `status` lists any other
+ublk devices the kernel still holds.
+
+The worker reads the drive's caching mode page at start. With the volatile
+write cache disabled (WCE=0), every completed WRITE is already durable, so the
+ublk device is exported as write-through and the kernel sends no flushes. With
+WCE=1 it is exported as write-back, and each flush becomes a SYNCHRONIZE
+CACHE. Restart the mapping after changing WCE on the drive.
 
 ### Real 528-byte SCSI device
 
@@ -213,8 +240,12 @@ sudo ./scripts/measure-blockdevice.sh \
   --write-tests --output /tmp/sectorwrap-with-writes.csv /dev/ublkb0
 ```
 
-The script requires `fio` and `python3`. It appends to an existing CSV, so
-use a new output file for a separate measurement series. To run selected
+The script requires `fio` and `python3`. It uses fio's `io_uring` engine by
+default; `--ioengine` selects another one (`libaio`, or `psync`, which ignores
+the queue depth and always runs at depth 1). The CSV records the engine in its
+last column. The script appends to an existing CSV, so use a new output file
+for a separate measurement series; a CSV with a different header is refused.
+To run selected
 stages only, pass a comma-separated list such as
 `--stages baseline,large-block,queue4`.
 Use `--runs 3` for repeated samples per stage; the CSV records the run
@@ -228,6 +259,9 @@ ublk queue depth reaches the disk. sg v3 allows 16 outstanding commands per
 descriptor, so each queue opens `depth / 16` descriptors. The request limit is
 512 KiB of payload (`--max-io-kib`), capped by the device's `max_sectors_kb`.
 `--raw-payload` skips validation on reads and is only meant for benchmarking.
+`--force-write-back` makes the worker report a volatile write cache although the
+drive has none, so every flush reaches the drive as SYNCHRONIZE CACHE; it is
+only meant for comparisons.
 
 `sectorwrap-bench` and `scripts/bench-native.sh` measure the same READ(16)
 path without any translation as the baseline for these numbers.
@@ -238,9 +272,12 @@ To develop without the real disk, `scripts/sd528-debug/` builds a
 ## Research notes and measurements
 
 - [research-528-byte-sectors.md](research-528-byte-sectors.md) – why 528-byte drives need a
-  translation layer, the options that were considered, and the lab journal.
-- [measurements/analysis.ipynb](measurements/analysis.ipynb) – all measurement series
-  (real SSD and emulator, old and new implementations) in one notebook.
+  translation layer, the options, and the design of the ublk worker.
+- [measurements/analysis.ipynb](measurements/analysis.ipynb) – sectorwrap on two real
+  528-byte SAS SSDs: throughput and paths, the drive against its data sheet, cost against
+  the native SCSI path, latency and CPU idle states, `fdatasync`, sustained writes, and
+  integrity. The data come from `scripts/eval-campaign.py`, `scripts/eval-cstate-probe.sh`
+  and `scripts/eval-datasheet.sh`.
 
 ## License
 

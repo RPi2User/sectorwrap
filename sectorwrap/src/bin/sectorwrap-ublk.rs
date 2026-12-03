@@ -7,8 +7,25 @@
 //! ever blocks on the disk and the full ublk queue depth reaches the device.
 //! Each sg descriptor carries at most 16 commands, so a queue of depth D uses
 //! ceil(D / 16) descriptors; tag `t` always uses descriptor `t / 16`.
+//!
+//! The device reports a volatile write cache only if the drive has one (WCE=1
+//! in the caching mode page). With WCE=0 every completed WRITE is already
+//! durable, so the device is exported as write-through and the kernel sends no
+//! FLUSH; each FLUSH would otherwise cost a SYNCHRONIZE CACHE round trip.
+//!
+//! SIGTERM and SIGINT stop and delete the ublk device before the worker exits,
+//! so its ID is free again as soon as the process is gone.
 
 use clap::Parser;
+
+/// `eprintln!` without the panic: a diagnostic that cannot be written (the terminal that started
+/// a manual run is gone, the log file system is full) must not take an I/O thread down.
+macro_rules! diag {
+    ($($arg:tt)*) => {{
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stderr(), $($arg)*);
+    }};
+}
 use io_uring::{opcode, types};
 use libublk::helpers::IoBuf;
 use libublk::io::{BufDescList, UblkDev, UblkIOCtx, UblkQueue};
@@ -49,6 +66,12 @@ struct Args {
         help = "Skip LBA/CRC validation on reads; writes remain protected"
     )]
     raw_payload: bool,
+    #[arg(
+        long,
+        help = "Report a volatile write cache even if the drive has none (WCE=0), so every \
+                flush reaches the drive as SYNCHRONIZE CACHE; for comparisons"
+    )]
+    force_write_back: bool,
 }
 
 struct Config {
@@ -163,7 +186,7 @@ impl QueueState {
             u32::from(tag),
             SG_TIMEOUT_MS,
         ) {
-            eprintln!("sg submit failed (tag {tag}): {error}");
+            diag!("sg submit failed (tag {tag}): {error}");
             self.complete(q, tag, Err(libc::EIO));
         }
     }
@@ -218,7 +241,7 @@ impl QueueState {
             if self.logged_errors < 10 {
                 self.logged_errors += 1;
                 let slot = &self.slots[tag as usize];
-                eprintln!(
+                diag!(
                     "SCSI error: lba {} blocks {} status {:#x} host {:#x} driver {:#x} resid {} sense {:02x?}",
                     slot.lba, slot.blocks, done.status, done.host_status, done.driver_status,
                     done.resid, sense
@@ -247,7 +270,7 @@ impl QueueState {
             if let Err(error) = result {
                 if self.logged_errors < 10 {
                     self.logged_errors += 1;
-                    eprintln!("read verification failed: {error}");
+                    diag!("read verification failed: {error}");
                 }
                 return self.complete(q, tag, Err(errno(&error)));
             }
@@ -268,7 +291,7 @@ impl QueueState {
                     Ok(Some(done)) => self.finish(q, done),
                     Ok(None) => break,
                     Err(error) => {
-                        eprintln!("sg reap failed: {error}");
+                        diag!("sg reap failed: {error}");
                         break;
                     }
                 }
@@ -335,12 +358,56 @@ fn max_transfer_bytes(device: &str) -> Option<usize> {
 }
 
 fn fail(message: String) -> ! {
-    eprintln!("{message}");
+    diag!("{message}");
     std::process::exit(2);
+}
+
+/// Signals the worker reacts to. They are blocked in every thread and taken by
+/// [`spawn_signal_thread`] with `sigwait`, so no handler runs inside an I/O path.
+fn shutdown_signals() -> libc::sigset_t {
+    // SAFETY: sigset_t is plain data, initialised by sigemptyset.
+    unsafe {
+        let mut set: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&mut set);
+        libc::sigaddset(&mut set, libc::SIGTERM);
+        libc::sigaddset(&mut set, libc::SIGINT);
+        libc::sigaddset(&mut set, libc::SIGHUP);
+        set
+    }
+}
+
+fn block_shutdown_signals() {
+    let set = shutdown_signals();
+    // SAFETY: called before any other thread exists; the mask is inherited by all threads.
+    let rc = unsafe { libc::pthread_sigmask(libc::SIG_BLOCK, &set, std::ptr::null_mut()) };
+    if rc != 0 {
+        fail(format!("cannot block signals: error {rc}"));
+    }
+}
+
+/// On SIGTERM or SIGINT, stop the device. The queue threads then finish, `run_target`
+/// returns and dropping the control deletes the device. SIGHUP is ignored.
+fn spawn_signal_thread(dev_id: u32) {
+    std::thread::spawn(move || {
+        let set = shutdown_signals();
+        loop {
+            let mut signal = 0;
+            // SAFETY: set is initialised, signal is a valid out pointer.
+            if unsafe { libc::sigwait(&set, &mut signal) } != 0 || signal == libc::SIGHUP {
+                continue;
+            }
+            diag!("signal {signal}: stopping /dev/ublkb{dev_id}");
+            match UblkCtrl::new_simple(dev_id as i32).and_then(|ctrl| ctrl.kill_dev()) {
+                Ok(_) => break,
+                Err(error) => diag!("cannot stop device {dev_id}: {error:?}"),
+            }
+        }
+    });
 }
 
 fn main() {
     env_logger::init();
+    block_shutdown_signals();
     let args = Args::parse();
     let geometry = Geometry::for_sector_size(args.sector_size)
         .unwrap_or_else(|e| fail(format!("invalid sector geometry: {e}")));
@@ -352,6 +419,25 @@ fn main() {
     let (capacity, block_size) = probe
         .read_capacity16()
         .unwrap_or_else(|e| fail(format!("cannot read capacity from {}: {e}", args.device)));
+    let volatile_cache = args.force_write_back
+        || match probe.write_cache_enabled() {
+            Ok(Some(false)) => false,
+            Ok(Some(true)) => true,
+            Ok(None) => {
+                diag!(
+                    "{}: no caching mode page; assuming a volatile write cache",
+                    args.device
+                );
+                true
+            }
+            Err(error) => {
+                diag!(
+                "{}: cannot read the caching mode page ({error}); assuming a volatile write cache",
+                args.device
+            );
+                true
+            }
+        };
     drop(probe);
     if block_size as usize != geometry.physical_bytes {
         fail(format!(
@@ -374,12 +460,12 @@ fn main() {
     if max_payload == 0 {
         fail("transfer limit of the device is below 4 KiB".into());
     }
-    eprintln!(
+    diag!(
         "WARNING: writes through this ublk device modify {}; \
          do not use the underlying device simultaneously",
         args.device
     );
-    eprintln!(
+    diag!(
         "{} sectors x {} B -> {} MiB exposed, max request {} KiB, {} queues x depth {} ({} sg fds each)",
         sectors,
         block_size,
@@ -388,6 +474,17 @@ fn main() {
         args.queues,
         args.depth,
         usize::from(args.depth).div_ceil(SG_MAX_QUEUE_PER_FD)
+    );
+    diag!(
+        "{}",
+        if args.force_write_back {
+            "write-back forced: device is write-back, FLUSH is sent as SYNCHRONIZE CACHE"
+        } else if volatile_cache {
+            "drive write cache on (WCE=1): device is write-back, FLUSH is sent as SYNCHRONIZE CACHE"
+        } else {
+            "drive write cache off (WCE=0): device is write-through, no FLUSH needed; \
+             restart the mapping if WCE is ever enabled"
+        }
     );
     let config = Arc::new(Config {
         device: args.device.clone(),
@@ -405,15 +502,30 @@ fn main() {
         0,
         UblkFlags::UBLK_DEV_F_ADD_DEV,
     )
-    .expect("create ublk control");
+    .unwrap_or_else(|e| {
+        fail(format!(
+            "cannot create ublk device {}: {e:?} (is ublk_drv loaded, is the ID still in use?)",
+            args.id
+        ))
+    });
+    spawn_signal_thread(ctrl.dev_info().dev_id);
     let size = geometry.payload_bytes as u64 * sectors;
-    ctrl.run_target(
+    if let Err(error) = ctrl.run_target(
         move |dev| {
             dev.set_default_params(size);
+            if !volatile_cache {
+                dev.tgt.params.basic.attrs &= !libublk::sys::UBLK_ATTR_VOLATILE_CACHE;
+            }
             Ok(())
         },
         move |qid, dev| queue_handler(qid, dev, config.clone()),
         |_ctrl| {},
-    )
-    .expect("run ublk target");
+    ) {
+        diag!("ublk device failed: {error:?}");
+        drop(ctrl);
+        std::process::exit(2);
+    }
+    // Dropping the control deletes the device and frees its ID.
+    drop(ctrl);
+    diag!("device removed, worker exits");
 }

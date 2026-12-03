@@ -178,10 +178,16 @@ volume, multipath device, or other consumer.
 
 ## Format a protected device
 
-`sectorwrap format` initializes the complete physical media unless `--sectors`
-is supplied. It writes a zero payload and newly generated protection data for
-every selected sector, so the operation is destructive and can take a long
-time on large disks.
+`sectorwrap format` zeroes the complete media unless `--sectors` is supplied;
+sectorwrap reads an all-zero sector as unwritten. It uses WRITE SAME(16) with
+UNMAP where the drive reads deallocated blocks back as zeros (LBPRZ=1), plain
+WRITE SAME(16) otherwise, and ordinary zero WRITEs as the last resort, then
+reads back a sample of blocks that must be zero. The operation is destructive.
+On the IBM-SSG SSVJ1P6 (1.6 TB) it takes 1.5 to 2.5 minutes:
+
+```text
+Format completed: /dev/sg7 (WRITE SAME(16) with UNMAP, 91 s; sample read back as zero)
+```
 
 Interactive formatting:
 
@@ -195,6 +201,7 @@ Expected confirmation:
 ! WARNING POTENTIAL DATA LOSS !
 Formatting Devices
    - /dev/sg5
+Every logical sector of every device will be zeroed.
 Confirm? (y/N)
 ```
 
@@ -228,8 +235,8 @@ The format layout is selected from the reported physical sector size:
 | 528 bytes | 512 bytes | 16-byte trailer: LBA (u64), CRC32C, magic |
 | 4224 bytes | 4096 bytes | 16-byte trailer + 112 zero bytes |
 
-An all-zero sector counts as unwritten, so `sg_format --size=528` is enough
-to prepare a disk; `sectorwrap format` is optional.
+An all-zero sector counts as unwritten, so a drive fresh from
+`sg_format --size=528` needs no `sectorwrap format`.
 
 Native 512-byte devices are passthrough devices and are intentionally refused
 by `format`.
@@ -263,13 +270,15 @@ sudo sectorwrap start /dev/sg0 /dev/sg2 /dev/sg6
 Expected output:
 
 ```text
-/dev/sg0 -> /dev/ublkb0
-/dev/sg2 -> /dev/ublkb1
-/dev/sg6 -> /dev/ublkb2
+/dev/sg0 -> /dev/ublkb0 (log /run/sectorwrap/worker-0.log)
+/dev/sg2 -> /dev/ublkb1 (log /run/sectorwrap/worker-1.log)
+/dev/sg6 -> /dev/ublkb2 (log /run/sectorwrap/worker-2.log)
 ```
 
-The manager waits until the ublk device node exists before reporting success.
-Mappings are recorded in:
+The manager loads `ublk_drv` if necessary and waits until the ublk device node
+exists before reporting success. An ID that the kernel still holds is skipped,
+so the numbers can have gaps. Each worker runs in its own session and logs to
+`/run/sectorwrap/worker-N.log`. Mappings are recorded in:
 
 ```text
 /run/sectorwrap/mappings
@@ -283,6 +292,48 @@ lsblk -o NAME,PATH,SIZE,LOG-SEC,PHY-SEC,TYPE,FSTYPE,MOUNTPOINTS
 ```
 
 Do not access `/dev/sg5` directly while its `/dev/ublkbN` mapping is active.
+
+A dual-ported drive appears once per port (for example `/dev/sg3` and
+`/dev/sg8`). Start only one of them. The manager compares the drives' identity
+(VPD page 0x83, or the serial number) and refuses a second path to a drive
+that is already mapped.
+
+### Write cache
+
+The worker reads the drive's caching mode page and logs the result:
+
+```text
+drive write cache off (WCE=0): device is write-through, no FLUSH needed; ...
+```
+
+With WCE=0 the ublk device reports `write through` in
+`/sys/block/ublkbN/queue/write_cache` and the kernel sends no flushes, which
+matters for workloads that call `fdatasync` after every write. With WCE=1 the
+device is write-back and every flush is passed to the drive as SYNCHRONIZE
+CACHE. If the caching page cannot be read, the worker assumes a volatile cache
+(write-back). After changing WCE on the drive, restart the mapping.
+
+### Latency and CPU idle states
+
+Every I/O through sectorwrap wakes up to three threads (interrupt, worker,
+application, worker). With the default power settings, cores sleep in deep
+C-states between requests, and at low queue depth this adds erratic outliers
+of 150 to 300 µs per I/O. Limiting the C-states to C1E or C1 does not help: it
+removes the outliers but makes queue depth 1 slower than without a limit. Only
+holding `/dev/cpu_dma_latency` at 0 (idle cores poll instead of sleeping) gives
+a stable latency of 7 to 17 µs above the native path per 4K I/O. For
+latency-sensitive workloads with few requests in flight, keep the file open
+with the value 0 for as long as the workload runs, for example:
+
+```bash
+python3 -c 'import os, struct, signal
+fd = os.open("/dev/cpu_dma_latency", os.O_WRONLY)
+os.write(fd, struct.pack("i", 0))
+signal.pause()' &
+```
+
+The limit holds until the process exits. Idle cores then draw more power.
+Throughput workloads with deep queues do not need it.
 
 ## Create and mount ext4
 
@@ -311,8 +362,11 @@ sudo sectorwrap stop /dev/ublkb0
 sudo sectorwrap status
 ```
 
-`stop` requests a graceful worker shutdown and waits for it to exit before
-removing the persistent mapping entry.
+`stop` sends SIGTERM to the worker, which stops and deletes its ublk device
+before it exits. The manager waits for the worker to exit and for the kernel to
+release the device ID, then removes the mapping entry. If the worker had
+crashed or was killed, `stop` deletes the dead ublk device it left behind;
+a device that is still live is never touched.
 
 ## Running from a checkout
 
@@ -353,6 +407,9 @@ sudo modprobe ublk_drv
 sudo dmesg --color=never | tail -100
 ```
 
+`start` prints the last lines of the worker log if the worker exits early.
+The full log is `/run/sectorwrap/worker-N.log`.
+
 Run the worker manually to see its diagnostic output:
 
 ```sh
@@ -374,6 +431,9 @@ ps -ef | grep '[s]ectorwrap-ublk'
 Use `sectorwrap stop /dev/ublkbN` for a live mapping. Do not delete the state
 file while a worker is still running.
 
+The message `... is another path to /dev/sgX (naa....)` means that the device
+is a second port of a drive that is already mapped. Use the existing mapping.
+
 ### ext4 reports I/O errors
 
 Stop using the filesystem immediately and inspect the worker log and kernel
@@ -382,6 +442,7 @@ messages:
 ```sh
 sudo dmesg --color=never | tail -100
 sudo sectorwrap status
+sudo tail -50 /run/sectorwrap/worker-N.log
 ```
 
 An LBA mismatch or uncorrectable protection error is intentionally returned as

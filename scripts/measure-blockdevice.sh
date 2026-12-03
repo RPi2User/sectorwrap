@@ -19,6 +19,9 @@ Options:
       --runs COUNT        Repeat every test COUNT times (default: 1)
       --write-tests       Also run sequential and random write tests
       --direct 0|1        Use direct I/O (default: 1)
+      --ioengine NAME     fio I/O engine (default: io_uring). The queue
+                          depth only takes effect with an asynchronous
+                          engine; psync always runs at depth 1.
   -h, --help              Show this help
 
 Examples:
@@ -46,6 +49,7 @@ stages="baseline,large-block,queue4,queue16,parallel4"
 runs=1
 write_tests=0
 direct=1
+ioengine=io_uring
 
 while (($#)); do
     case "$1" in
@@ -58,6 +62,7 @@ while (($#)); do
         --runs) runs=$2; shift 2 ;;
         --write-tests) write_tests=1; shift ;;
         --direct) direct=$2; shift 2 ;;
+        --ioengine) ioengine=$2; shift 2 ;;
         -h|--help) usage; exit 0 ;;
         --) shift; break ;;
         -*) echo "unknown option: $1" >&2; usage >&2; exit 2 ;;
@@ -89,6 +94,10 @@ command -v python3 >/dev/null || {
     echo "--direct must be 0 or 1" >&2
     exit 2
 }
+[[ "$ioengine" =~ ^[a-z0-9_]+$ ]] || {
+    echo "--ioengine must be a fio engine name such as io_uring, libaio or psync" >&2
+    exit 2
+}
 [[ "$runtime" =~ ^[1-9][0-9]*$ ]] || {
     echo "--runtime must be a positive integer" >&2
     exit 2
@@ -117,7 +126,7 @@ header = [
     "timestamp_utc", "device", "stage", "test", "rw", "block_size",
     "iodepth", "numjobs", "size", "runtime_s", "direct", "run", "bytes",
     "io_bytes_per_s", "iops", "runtime_ms", "latency_mean_ns",
-    "latency_p50_ns", "latency_p95_ns", "latency_p99_ns",
+    "latency_p50_ns", "latency_p95_ns", "latency_p99_ns", "ioengine",
 ]
 new_file = not os.path.exists(path) or os.path.getsize(path) == 0
 if new_file:
@@ -153,7 +162,7 @@ run_test() {
     local name="${stage}-${rw}-run${run}"
     local result="$tmp_dir/$name.json"
 
-    echo "Running $name on $device (bs=$stage_block_size, iodepth=$iodepth, numjobs=$numjobs) ..."
+    echo "Running $name on $device (bs=$stage_block_size, iodepth=$iodepth, numjobs=$numjobs, $ioengine) ..."
     fio \
         --name="$name" \
         --filename="$device" \
@@ -162,6 +171,7 @@ run_test() {
         --size="$size" \
         --runtime="$runtime" \
         --time_based \
+        --ioengine="$ioengine" \
         --iodepth="$iodepth" \
         --numjobs="$numjobs" \
         --direct="$direct" \
@@ -172,7 +182,7 @@ run_test() {
 
     python3 - "$result" "$output" "$device" "$stage" "$name" "$rw" \
         "$stage_block_size" "$iodepth" "$numjobs" "$size" "$runtime" \
-        "$direct" "$run" <<'PY'
+        "$direct" "$run" "$ioengine" <<'PY'
 import csv
 import datetime
 import json
@@ -180,7 +190,7 @@ import sys
 
 (
     result, output, device, stage, name, rw, block_size, iodepth,
-    numjobs, size, runtime, direct, run
+    numjobs, size, runtime, direct, run, ioengine
 ) = sys.argv[1:]
 with open(result, encoding="utf-8") as file:
     data = json.load(file)
@@ -208,7 +218,7 @@ with open(output, "a", newline="", encoding="utf-8") as file:
         name, rw, block_size, iodepth, numjobs, size, runtime, direct,
         run, io_bytes, bytes_per_second, iops, runtime_ms,
         latency_mean, percentile("50.000000"),
-        percentile("95.000000"), percentile("99.000000"),
+        percentile("95.000000"), percentile("99.000000"), ioengine,
     ])
 PY
 }
