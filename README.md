@@ -271,6 +271,8 @@ To develop without the real disk, `scripts/sd528-debug/` builds a
 
 ## Research notes and measurements
 
+- [measurements/README.md](measurements/README.md) – summary of the results on IBM 528-byte
+  SAS SSDs, the drives against their data sheet, mirror behaviour, production setup and limits.
 - [research-528-byte-sectors.md](research-528-byte-sectors.md) – why 528-byte drives need a
   translation layer, the options, and the design of the ublk worker.
 - [measurements/analysis.ipynb](measurements/analysis.ipynb) – sectorwrap on two real

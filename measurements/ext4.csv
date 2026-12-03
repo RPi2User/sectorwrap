@@ -1,0 +1,6 @@
+step,bytes,seconds,mb_s,result
+"mkfs.ext4 1.4 TiB, inode tables and journal written up front",0,53.6,,ok
+"copy /usr (152331 files) with tar, incl. sync",8535523778,38.3,223,ok
+"verify all 152331 files (sha256, 8 workers) after unmount, worker restart, cache drop",8535523778,33.4,255,all OK
+32 GiB file: fio write 1M QD16 (O_DIRECT),34359738368,68.6,501,errors=0
+32 GiB file: fio crc32c verify read,34359738368,64.7,531,verify OK

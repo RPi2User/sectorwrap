@@ -1,0 +1,8 @@
+case,how,read_through_sectorwrap,worker_log
+intact sector,written through sectorwrap,ok,
+payload bit flip,one bit of the payload flipped on the raw device,Eingabe-/Ausgabefehler,read verification failed: sector 1100: CRC32C mismatch
+CRC bit flip,one bit of the stored CRC32C flipped,Eingabe-/Ausgabefehler,read verification failed: sector 1200: CRC32C mismatch
+misplaced sector,valid sector of LBA 1300 copied to LBA 1301,Eingabe-/Ausgabefehler,read verification failed: sector 1301: stored LBA 1300 does not match requested LBA
+foreign data,528 random bytes written to the raw device,Eingabe-/Ausgabefehler,read verification failed: sector 1400: not written by sectorwrap (bad trailer magic)
+all-zero sector,528 zero bytes (unwritten or formatted),"ok, 512 zero bytes",
+rewrite after corruption,LBA 1100 rewritten through sectorwrap,ok,

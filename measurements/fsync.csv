@@ -1,0 +1,13 @@
+threads,write_cache,deep_cstates,ops_s,read_iops,write_iops,read_p99_us,write_p99_us,sync_p99_us
+1,write through,allowed,1244,869,375,2310,766,31
+5,write through,allowed,6127,4294,1833,3064,946,19
+32,write through,allowed,9795,6839,2956,6259,5210,15
+1,write through,off,2555,1788,768,2343,249,2
+5,write through,off,7213,5039,2174,2933,1483,4
+32,write through,off,9986,6991,2995,5669,5210,3
+1,write back,allowed,1103,774,329,1712,782,412
+5,write back,allowed,3970,2786,1185,3195,2769,3064
+32,write back,allowed,5086,3557,1530,7504,6914,15925
+1,write back,off,2287,1602,685,2277,264,101
+5,write back,off,4684,3274,1409,2966,2671,2867
+32,write back,off,5125,3582,1543,7176,6717,15139

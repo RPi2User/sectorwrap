@@ -1,0 +1,3 @@
+ssd,path,sectors,seconds,method
+s1,a,3030911576,91,WRITE SAME(16) with UNMAP
+s2,b,3030911576,154,WRITE SAME(16) with UNMAP
