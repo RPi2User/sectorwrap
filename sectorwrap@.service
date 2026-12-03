@@ -1,0 +1,30 @@
+[Unit]
+Description=sectorwrap block device for drive %I
+Documentation=https://github.com/RPi2User/sectorwrap
+# Block storage below file systems, md and LVM: start early, and do not stop it during
+# shutdown. The worker keeps serving until file systems and md arrays are detached; its
+# argv[0] starts with '@', so the final killing spree of systemd-shutdown spares it.
+# (Slice=system.slice below: the per-template slice would be stopped at shutdown.)
+DefaultDependencies=no
+IgnoreOnIsolate=yes
+Wants=modprobe@ublk_drv.service
+After=modprobe@ublk_drv.service systemd-udevd.service
+# A worker that does not find its drive gives up after 30 s; keep trying for as long as it takes.
+StartLimitIntervalSec=0
+
+[Service]
+Type=notify
+Slice=system.slice
+ExecStart=@/usr/local/bin/sectorwrap @sectorwrap run %I
+# After a crash the next worker takes the block device over; I/O pauses meanwhile. The first
+# restart is immediate, repeated ones back off up to 30 s.
+Restart=on-failure
+RestartSec=100ms
+RestartSteps=8
+RestartMaxDelaySec=30s
+TimeoutStartSec=60
+TimeoutStopSec=60
+OOMScoreAdjust=-1000
+
+[Install]
+WantedBy=multi-user.target

@@ -1,248 +1,113 @@
 # sectorwrap
 
-`sectorwrap` is a Rust userspace block-device wrapper for media whose physical
-sector size is larger than the logical sector size expected by Linux.
+sectorwrap makes SCSI disks with 528-byte blocks (and similar sizes such as 4160 or 4224)
+usable as ordinary Linux block devices. Linux only handles block sizes that are powers of
+two, so such disks (for example SSDs from IBM storage systems) are unusable out of the box.
+sectorwrap maps one such drive to `/dev/ublkbN` with 512-byte sectors and uses the 16 spare
+bytes of every block for the sector's LBA and a CRC32C. Every read is checked: a changed,
+misplaced or foreign block is an I/O error, never wrong data.
 
-The implementation is layered so the sector format and protection rules can be
-tested without SCSI hardware.
+- One small program, no kernel module: a userspace block device (ublk) that sends one SCSI
+  command per request straight to the drive. It runs at the drive's native throughput.
+- Each drive runs as its own systemd service (`sectorwrap@KEY.service`), with logs in the journal.
+- A crashed worker is replaced within a fraction of a second. The block device stays in
+  place, so mounts and md arrays only see a short pause.
 
-## Protection layout (trailer v2)
+How it works: [docs/design.md](docs/design.md). Measurements: [docs/results.md](docs/results.md).
 
-The logical payload is the largest 512-byte-aligned prefix of the physical
-sector. The first 16 bytes of the remaining tail carry the trailer, the rest
-of the tail is zero:
+## Requirements
 
-| Offset in tail | Bytes | Content |
-|---:|---:|---|
-| 0 | 8 | LBA, little endian |
-| 8 | 4 | CRC32C over payload and the stored LBA, little endian |
-| 12 | 4 | magic / format version `0x53570002`, little endian |
+- Linux with the `ublk_drv` module (user recovery support) and the `sg` driver. Developed and
+  tested on Linux 7.3 (Fedora 43).
+- systemd 254 or newer.
+- Rust 1.80 or newer to build. The only dependencies are the crates `io-uring` and `libc`.
+- root.
 
-| Physical sector | Payload | Tail |
-|---:|---:|---|
-| 512 | 512 | none, passthrough |
-| 528 | 512 | 16-byte trailer |
-| 4224 | 4096 | 16-byte trailer + 112 zero bytes |
+## Build and install
 
-Other sector sizes (for example 520) are rejected.
-
-A physical sector that consists only of zero bytes is valid and reads as a
-zero payload ("unwritten"). A fresh `sg_format --size=528` therefore needs no
-initialisation pass, and a later UNMAP/discard can be supported safely.
-Anything else without a valid trailer is an I/O error: CRC mismatch, an LBA
-that differs from the requested one (misdirected write), or a missing magic.
-The SSD has its own ECC and end-to-end protection, so the trailer only
-*detects*; it never corrects. No corrupted sector is replaced with zeroes.
-
-## Architecture
-
-```mermaid
-flowchart LR
-    U[Filesystem / fio] --> K[Linux block layer]
-    K --> UB[Rust ublk adapter]
-    UB --> M[SectorMapper]
-    M --> G[Geometry and protection profile]
-    G --> L[LBA + CRC32C trailer]
-    M --> B[Backend trait]
-    B --> S[SG_IO backend]
-    B --> X[Mock backend]
-    S --> D[Physical block device]
-    X --> T[Test image]
+```bash
+cargo build --release
+install -m 755 target/release/sectorwrap /usr/local/bin/
+install -m 644 sectorwrap@.service /etc/systemd/system/
+systemctl daemon-reload
 ```
 
-## Use sectorwrap (CLI)
+## Use
 
-`sectorwrap` is a command-line tool. Typical users should run the binaries, not
-the Rust library crates directly.
+```console
+# sectorwrap status
+no drives mapped
 
-### Dependencies
+unmapped drives:
+PATH      HBA PORT   KEY                  DRIVE                   BLOCK      SIZE
+sg6       6:3        0x5000c500bb3502bd   naa.5000c500bb3502bc      528   1.55 TB
+sg7       6:2        0x5000c500bb3502be   naa.5000c500bb3502bc      528   1.55 TB
 
-- Rust toolchain (`cargo`, `rustc`) on stable
-- C toolchain with `cc` available
-- `pkg-config`
-- Linux kernel support for `ublk` and `io_uring` plus `/dev/ublk-control`
-  (required for `sectorwrap-ublk`)
-- Shared `libclang` library available at runtime/build time when building the
-  `ublk` feature (bindgen requirement)
-- SCSI generic device nodes (`/dev/sg*`) for real-device operation
-
-### Build and install
-
-Clone this repository
-
-```sh
-cd sectorwrap
+# sectorwrap format /dev/sg7          # once per drive: zeroes it (asks for confirmation)
+# sectorwrap start /dev/sg7
+/dev/ublkb0 ← /dev/sg7 (naa.5000c500bb3502bc, key 0x5000c500bb3502be)
+# sectorwrap stop /dev/ublkb0
 ```
 
-Build release binaries:
+| Command | What it does |
+|---|---|
+| `status` | Mapped devices with path, drive, size, cache mode and state; drives that could be mapped |
+| `start DRIVE...` | Map now: starts `sectorwrap@KEY.service` and prints the block device |
+| `stop [--force] DEV...` | Unmap. Refuses a device that is mounted, part of md/LVM or open; `--force` removes it anyway |
+| `enable DRIVE...` | Map now and at every boot |
+| `disable DRIVE...` | No longer map at boot (does not stop) |
+| `format [--yes] DRIVE` | Zero the whole drive and verify it; destroys all data. Refuses a mapped drive |
+| `run DRIVE` | Serve in the foreground; this is what the service runs |
 
-```sh
-cargo build --release --bin sectorwrap
-cargo build --release --features ublk --bin sectorwrap-ublk
-```
+`DRIVE` is a `/dev/sgN`, a `/dev/sdX`, a `/dev/disk/by-*` link, a drive port address or a
+WWID. `DEV` can also be `/dev/ublkbN` or a key.
 
-Install both binaries together:
+**Keys.** `sgN` numbers change between boots, so a mapping is named by a stable key. On SAS
+the key is the address of the drive port the path ends at (`0x5000c500bb3502be`). It pins
+that path: a dual-ported drive has one key per port. Elsewhere the key is the drive's WWID.
+A drive is only ever mapped through one path at a time.
 
-```sh
-sudo install -Dm755 target/release/sectorwrap /usr/local/bin/sectorwrap
-sudo install -Dm755 target/release/sectorwrap-ublk /usr/local/bin/sectorwrap-ublk
-```
+**Device names.** `ublkbN` numbers are handed out in start order and can differ after a
+reboot. Refer to what lies on top by its UUID (file system, md, LVM), not by `ublkbN`.
 
-Verify:
+**Formatting.** sectorwrap reads an all-zero block as unwritten. A drive therefore needs
+`format` once, unless it is already zeroed or deallocated. `format` uses WRITE SAME with
+UNMAP where the drive reads deallocated blocks as zeros: 1.6 TB take about 80 s.
 
-```sh
-sectorwrap --help
-sectorwrap-ublk --help
-```
+## Operation
 
-## Device manager
+- **Write cache.** A drive without a volatile write cache (WCE=0) is exported as
+  write-through, so `fsync` costs no device command. With WCE=1 every flush becomes a
+  SYNCHRONIZE CACHE.
+- **Errors.** Every I/O error is logged with its cause, for example
+  `read of block 2008: block was written for LBA 2000`. See them with
+  `journalctl -u 'sectorwrap@*'`.
+- **Crash.** If a worker dies, the kernel keeps the block device and holds its I/O. systemd
+  starts a new worker at once, which takes the device over and reissues what was in flight.
+  If the drive is not reachable within 30 s, or the worker dies more than three times within a
+  minute, the device is removed so that its users get errors instead of waiting.
+- **Drive missing.** A worker waits 30 s for its drive, then the service retries with growing
+  delays (up to 30 s) until the drive appears.
+- **Shutdown.** The services are not stopped during shutdown. They keep serving until file
+  systems and md arrays are closed, so a mirror stays clean across reboots.
+- **Mirroring.** For redundancy, use md RAID1 with an internal bitmap over two drives on
+  different paths (different HBA ports, cables, enclosure modules). Schedule `md check`
+  (Fedora: `raid-check.timer`). A block that fails sectorwrap's check reads as an I/O error,
+  so md repairs it from the other leg.
+- **Latency.** At low queue depth the CPUs' deep idle states add up to 300 µs per I/O. If that
+  matters, hold `/dev/cpu_dma_latency` at 0 while the workload runs (see
+  [docs/results.md](docs/results.md)).
+- **Mounts at boot.** Add `nofail` (and if needed `x-systemd.device-timeout=`) to file systems
+  on sectorwrap devices, so that a missing drive does not stop the boot.
 
-The main `sectorwrap` binary manages SCSI generic devices and their ublk
-workers:
+## Limits
 
-```sh
-sudo sectorwrap status
-sudo sectorwrap format /dev/sg0 /dev/sg2
-sudo sectorwrap start /dev/sg0 /dev/sg2 /dev/sg6
-sudo sectorwrap stop /dev/ublkb0
-```
-
-`start` uses four independent ublk queues by default. Override this with
-`--queues N` when comparing queue counts or when a device/HBA has a lower
-concurrency limit. For a read-only performance comparison, use
-`--raw-payload`; it skips LBA/CRC validation on reads while retaining the
-protected write path:
-
-```sh
-sudo sectorwrap start --queues 4 --raw-payload /dev/sg1
-```
-
-`status` probes every `/dev/sg*` device with SCSI `READ CAPACITY(16)` and
-reports physical sector size, capacity, and active mappings. Native 512-byte
-devices are supported as passthrough mappings; they do not receive synthetic
-LBA/CRC metadata.
-
-`format` is destructive. It writes every physical sector with a zero payload
-and freshly generated protection data, then synchronizes the device cache. It
-requires an interactive `y` confirmation:
-
-```text
-! WARNING POTENTIAL DATA LOSS !
-Formatting Devices
-   - /dev/sg0
-Confirm? (y/N)
-```
-
-Use `--yes` only for explicitly controlled automation. Formatting is refused
-for native 512-byte devices and devices currently managed by sectorwrap. The
-current state file is `/run/sectorwrap/mappings`; it is updated atomically.
-`start` waits for the corresponding `/dev/ublkbN` node before reporting
-success, and `stop` waits for the worker to exit before removing the mapping.
-
-### Real 528-byte SCSI device
-
-The ublk adapter can use a SCSI generic device directly. This is destructive:
-do not use the underlying `/dev/sdX` or `/dev/sg5` concurrently, and verify the
-path before allowing writes.
-
-```sh
-sudo sg_inq /dev/sg5
-sudo sg_readcap -l /dev/sg5
-```
-
-The capacity output must report a 528-byte logical block. Build the ublk
-feature, then run it in the foreground:
-
-```sh
-sudo -E env \
-  LIBCLANG_PATH=/usr/lib/llvm-*/lib \
-  cargo run -p sectorwrap --features ublk --bin sectorwrap-ublk -- \
-  --device /dev/sg5 \
-  --sector-size 528 \
-  --queues 4 \
-  --depth 64
-```
-
-`READ CAPACITY(16)` determines the exposed size automatically. The process
-creates a ublk device only after the reported physical sector size matches
-`--sector-size`. In another terminal, identify the resulting device:
-
-```sh
-lsblk -o NAME,PATH,SIZE,LOG-SEC,PHY-SEC,TYPE,FSTYPE,MOUNTPOINTS
-```
-
-Before formatting, verify the target path carefully. Then create and mount an
-ext4 filesystem on the ublk device (replace `/dev/ublkb0` with the actual
-device shown by `lsblk`):
-
-```sh
-sudo mkfs.ext4 -F -b 4096 /dev/ublkb0
-sudo mkdir -p /mnt/sectorwrap-test
-sudo mount /dev/ublkb0 /mnt/sectorwrap-test
-echo "sectorwrap hardware test" | sudo tee /mnt/sectorwrap-test/test.txt
-sync
-sudo cat /mnt/sectorwrap-test/test.txt
-sudo umount /mnt/sectorwrap-test
-```
-
-Stop the foreground process with `Ctrl-C` after unmounting. Do not format the
-underlying SCSI device directly: that would bypass sectorwrap's LBA and CRC
-protection tail.
-
-## Measure a block device
-
-The repository includes a CSV benchmark script for any Linux block device.
-It runs staged sequential and random read tests by default. The stages
-increase block size, queue depth, and parallelism; the device is not modified
-unless `--write-tests` is explicitly supplied:
-
-```sh
-sudo ./scripts/measure-blockdevice.sh \
-  --output /tmp/sectorwrap.csv \
-  --size 1G \
-  --runtime 30 \
-  /dev/ublkb0
-```
-
-The CSV contains one row per test with throughput, IOPS, runtime, and
-latency (mean, p50, p95, and p99), plus the stage parameters. Write tests are
-destructive and should only be run against an unmounted test device:
-
-```sh
-sudo ./scripts/measure-blockdevice.sh \
-  --write-tests --output /tmp/sectorwrap-with-writes.csv /dev/ublkb0
-```
-
-The script requires `fio` and `python3`. It appends to an existing CSV, so
-use a new output file for a separate measurement series. To run selected
-stages only, pass a comma-separated list such as
-`--stages baseline,large-block,queue4`.
-Use `--runs 3` for repeated samples per stage; the CSV records the run
-number and computes aggregate throughput from the actual fio runtime.
-
-The ublk worker maps every ublk request to exactly one READ(16)/WRITE(16)
-(user LBA n is device LBA n; there is no read-modify-write with 528-byte
-sectors). Commands go out through the non-blocking sg v3 interface and finish
-via `poll` on the sg descriptors inside the queue's own io_uring, so the full
-ublk queue depth reaches the disk. sg v3 allows 16 outstanding commands per
-descriptor, so each queue opens `depth / 16` descriptors. The request limit is
-512 KiB of payload (`--max-io-kib`), capped by the device's `max_sectors_kb`.
-`--raw-payload` skips validation on reads and is only meant for benchmarking.
-
-`sectorwrap-bench` and `scripts/bench-native.sh` measure the same READ(16)
-path without any translation as the baseline for these numbers.
-
-To develop without the real disk, `scripts/sd528-debug/` builds a
-`scsi_debug` variant that emulates a 528-byte SCSI disk.
-
-## Research notes and measurements
-
-- [research-528-byte-sectors.md](research-528-byte-sectors.md) – why 528-byte drives need a
-  translation layer, the options that were considered, and the lab journal.
-- [measurements/analysis.ipynb](measurements/analysis.ipynb) – all measurement series
-  (real SSD and emulator, old and new implementations) in one notebook.
+- One path per drive: if that path fails, the device returns errors (a mirror on another drive
+  keeps running).
+- No discard/TRIM.
+- The payload is a power of two from 512 to 4096 bytes. Blocks with fewer than 16 spare bytes
+  (520-byte disks) are not supported.
 
 ## License
 
-The project is released under GPL-3.0-or-later. Source files carry the SPDX
-identifier `GPL-3.0-or-later`.
+GPL-3.0-or-later.
