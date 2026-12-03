@@ -1,12 +1,19 @@
-[workspace]
-members = ["sectorwrap-core", "sectorwrap"]
-resolver = "2"
-
-[workspace.package]
+[package]
+name = "sectorwrap"
 version = "0.1.0"
 edition = "2021"
+rust-version = "1.80"
 license = "GPL-3.0-or-later"
-authors = ["Sectorwrap contributors"]
+description = "SCSI disks with 528-byte (and similar) blocks as ordinary Linux block devices, with a CRC32C and LBA check on every sector"
+repository = "https://github.com/RPi2User/sectorwrap"
 
-[workspace.dependencies]
-thiserror = "2"
+[dependencies]
+io-uring = "0.7"
+libc = "0.2"
+
+[profile.release]
+# A bug must not leave a half-working worker behind: the process ends, the kernel keeps the
+# block device and systemd starts a new worker that takes it over (ublk user recovery).
+panic = "abort"
+lto = true
+codegen-units = 1
