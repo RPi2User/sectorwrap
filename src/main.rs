@@ -2,6 +2,7 @@
 //! Every block carries a CRC32C and its own LBA, checked on every read.
 
 mod device;
+mod paths;
 mod queue;
 mod scsi;
 mod state;
@@ -17,15 +18,16 @@ use trailer::Geometry;
 
 const USAGE: &str = "\
 usage: sectorwrap status
-       sectorwrap start DRIVE...        map drives now (systemd unit sectorwrap@KEY)
+       sectorwrap start DRIVE...        map drives now (systemd unit sectorwrap@WWID)
        sectorwrap stop [--force] DEV... unmap; refuses devices in use unless --force
        sectorwrap enable DRIVE...       map now and at every boot
        sectorwrap disable DRIVE...      no longer map at boot (does not stop)
        sectorwrap format [--yes] DRIVE  zero the whole drive (destroys all data)
        sectorwrap run DRIVE             serve in the foreground (used by systemd)
 
-DRIVE: /dev/sgN, /dev/sdX, a /dev/disk/by-* link, a drive port address (0x5000...,
-       pins that path) or a WWID (naa....). DEV: a DRIVE, /dev/ublkbN or a KEY.";
+DRIVE: any path to a drive: /dev/sgN, /dev/sdX, a /dev/disk/by-* link, a drive port
+       address (0x5000...), or the drive's WWID (naa....). A drive is always served over
+       all its paths. DEV: a DRIVE or /dev/ublkbN.";
 
 /// Log line for the journal: `<priority>message` (3 error, 4 warning, 5 notice, 6 info).
 pub fn log(priority: u8, message: &str) {
@@ -54,7 +56,7 @@ fn main() -> ExitCode {
         (Some("enable"), [_, ..]) => each(&operands, |d| {
             systemctl(&["enable"], d).and_then(|_| start(d))
         }),
-        (Some("disable"), [_, ..]) => each(&operands, |d| systemctl(&["disable"], d).map(drop)),
+        (Some("disable"), [_, ..]) => each(&operands, disable),
         (Some("format"), [drive]) => format(drive, flag("--yes")),
         (Some("run"), [drive]) => worker::run(drive),
         _ => Err(USAGE.to_owned()),
@@ -83,13 +85,13 @@ fn each(items: &[&str], mut f: impl FnMut(&str) -> Result<(), String>) -> Result
     }
 }
 
-fn unit(key: &str) -> String {
-    format!("sectorwrap@{key}.service")
+pub fn unit(instance: &str) -> String {
+    format!("sectorwrap@{instance}.service")
 }
 
-/// Run `systemctl <args> sectorwrap@<key>.service` for a drive; returns the key.
+/// Run `systemctl <args> sectorwrap@<wwid>.service` for a drive; returns the WWID.
 fn systemctl(args: &[&str], drive: &str) -> Result<String, String> {
-    let key = device::resolve(drive)?.key().to_owned();
+    let key = device::resolve(drive)?.wwid;
     let ok = Command::new("systemctl")
         .args(args)
         .arg(unit(&key))
@@ -105,20 +107,45 @@ fn systemctl(args: &[&str], drive: &str) -> Result<String, String> {
     Ok(key)
 }
 
+/// sectorwrap 0.1 named units and state files after a path (drive port address): disable
+/// those too, so that an old unit does not map the drive at boot.
+fn disable(drive: &str) -> Result<(), String> {
+    let key = systemctl(&["disable"], drive)?;
+    for path in device::paths_of(&key) {
+        let old = unit(&path.id);
+        let enabled = Command::new("systemctl")
+            .args(["--quiet", "is-enabled", &old])
+            .status()
+            .is_ok_and(|s| s.success());
+        if enabled {
+            let _ = Command::new("systemctl").args(["disable", &old]).status();
+        }
+    }
+    Ok(())
+}
+
 fn start(drive: &str) -> Result<(), String> {
     let path = device::resolve(drive)?;
-    let key = path.key().to_owned();
+    let key = path.wwid.clone();
     if let Some(s) = State::read(&key) {
-        println!("{} already serves {} ({})", s.block_device(), s.sg, key);
+        println!(
+            "{} already serves {} ({})",
+            s.block_device(),
+            key,
+            s.paths_text()
+        );
         return Ok(());
     }
-    if let Some(s) = State::all().into_iter().find(|s| s.wwid == path.wwid) {
+    if let Some(s) = State::all()
+        .into_iter()
+        .find(|s| s.paths.iter().any(|p| p.sg == path.sg || p.id == path.id))
+    {
         return Err(format!(
-            "{}: drive {} is already mapped as {} through {} (one path per drive)",
+            "{}: drive {} is mapped by an older sectorwrap as {} ({}); stop it first",
             path.sg,
-            path.wwid,
+            key,
             s.block_device(),
-            s.sg
+            s.unit
         ));
     }
     let cap = scsi::Drive::open(&path.sg)
@@ -136,7 +163,7 @@ fn start(drive: &str) -> Result<(), String> {
         .map_err(|e| format!("systemctl: {e}"))?;
     match State::read(&key) {
         Some(s) if status.success() => {
-            println!("{} ← {} ({}, key {})", s.block_device(), s.sg, s.wwid, key);
+            println!("{} ← {} ({})", s.block_device(), key, s.paths_text());
             Ok(())
         }
         _ => Err(format!(
@@ -149,16 +176,17 @@ fn start(drive: &str) -> Result<(), String> {
 
 fn stop(dev: &str, force: bool) -> Result<(), String> {
     let all = State::all();
-    let found = all
-        .iter()
-        .find(|s| s.block_device() == dev || s.key == dev || s.sg == dev)
-        .cloned();
-    let s = match found {
+    let named = |s: &State| {
+        s.block_device() == dev
+            || s.key == dev
+            || s.paths.iter().any(|p| p.sg == dev || p.id == dev)
+    };
+    let s = match all.iter().find(|s| named(s)).cloned() {
         Some(s) => s,
         None => {
             let path = device::resolve(dev)?;
             all.into_iter()
-                .find(|s| s.key == path.key() || s.wwid == path.wwid)
+                .find(|s| s.key == path.wwid || s.paths.iter().any(|p| p.id == path.id))
                 .ok_or(format!("{dev} is not mapped"))?
         }
     };
@@ -188,15 +216,18 @@ fn stop(dev: &str, force: bool) -> Result<(), String> {
         }
         _ => {}
     }
-    let _ = Command::new("systemctl")
-        .args(["stop", &unit(&s.key)])
-        .status();
+    let unit = if s.unit.is_empty() {
+        unit(&s.key)
+    } else {
+        s.unit.clone()
+    };
+    let _ = Command::new("systemctl").args(["stop", &unit]).status();
     if State::read(&s.key).is_some() {
         // no worker cleaned up (it was not running): remove the device here
         let _ = ctl.delete(s.dev);
         State::remove(&s.key);
     }
-    println!("stopped {} ({})", s.block_device(), s.sg);
+    println!("stopped {} ({})", s.block_device(), s.key);
     Ok(())
 }
 
@@ -207,8 +238,8 @@ fn status() -> Result<(), String> {
         println!("no drives mapped");
     } else {
         println!(
-            "{:<12} {:<9} {:<10} {:<20} {:<22} {:>9}  {:<14} STATE",
-            "DEVICE", "PATH", "HBA PORT", "KEY", "DRIVE", "SIZE", "CACHE"
+            "{:<12} {:<22} {:>9}  {:<14} {:<6} PATHS",
+            "DEVICE", "DRIVE", "SIZE", "CACHE", "STATE"
         );
         for s in &mapped {
             let info = ctl.as_mut().and_then(|c| c.info(s.dev).ok());
@@ -222,45 +253,59 @@ fn status() -> Result<(), String> {
                 "write-through"
             };
             println!(
-                "{:<12} {:<9} {:<10} {:<20} {:<22} {:>9}  {:<14} {state}",
+                "{:<12} {:<22} {:>9}  {:<14} {:<6} {}",
                 s.block_device(),
-                s.sg.trim_start_matches("/dev/"),
-                s.hba_port,
                 s.key,
-                s.wwid,
                 size(s.bytes),
-                cache
+                cache,
+                state,
+                s.paths_text()
             );
         }
     }
-    let mut free = Vec::new();
+    // unmapped drives that sectorwrap can serve, each with all its paths
+    let mut drives: Vec<(String, Vec<device::DrivePath>)> = Vec::new();
     for p in device::all() {
-        if mapped.iter().any(|s| s.wwid == p.wwid) {
+        if mapped.iter().any(|s| s.key == p.wwid) {
             continue;
         }
-        let Ok(cap) = scsi::Drive::open(&p.sg).and_then(|d| d.capacity()) else {
-            continue;
-        };
-        if let Some(geo) = Geometry::new(cap.block_size) {
-            free.push((p, cap, geo));
+        match drives.iter_mut().find(|(wwid, _)| *wwid == p.wwid) {
+            Some((_, paths)) => paths.push(p),
+            None => drives.push((p.wwid.clone(), vec![p])),
+        }
+    }
+    let mut free = Vec::new();
+    for (wwid, paths) in drives {
+        let cap = paths
+            .iter()
+            .find_map(|p| scsi::Drive::open(&p.sg).and_then(|d| d.capacity()).ok());
+        if let Some(cap) = cap {
+            if let Some(geo) = Geometry::new(cap.block_size) {
+                free.push((wwid, paths, cap, geo));
+            }
         }
     }
     if !free.is_empty() {
         println!("\nunmapped drives:");
-        println!(
-            "{:<9} {:<10} {:<20} {:<22} {:>6} {:>9}",
-            "PATH", "HBA PORT", "KEY", "DRIVE", "BLOCK", "SIZE"
-        );
-        for (p, cap, geo) in free {
+        println!("{:<22} {:>6} {:>9}  PATHS", "DRIVE", "BLOCK", "SIZE");
+        for (wwid, paths, cap, geo) in free {
             let bytes = cap.blocks * geo.payload as u64;
+            let paths: Vec<String> = paths
+                .iter()
+                .map(|p| {
+                    let sg = p.sg.trim_start_matches("/dev/");
+                    match &p.hba_port {
+                        Some(port) => format!("{sg} {port}"),
+                        None => sg.to_owned(),
+                    }
+                })
+                .collect();
             println!(
-                "{:<9} {:<10} {:<20} {:<22} {:>6} {:>9}",
-                p.sg.trim_start_matches("/dev/"),
-                p.hba_port.clone().unwrap_or_default(),
-                p.key(),
-                p.wwid,
+                "{:<22} {:>6} {:>9}  {}",
+                wwid,
                 cap.block_size,
-                size(bytes)
+                size(bytes),
+                paths.join(", ")
             );
         }
     }
@@ -274,7 +319,10 @@ fn size(bytes: u64) -> String {
 /// Zero the drive. sectorwrap reads an all-zero block as unwritten, so a zeroed drive is ready.
 fn format(drive: &str, yes: bool) -> Result<(), String> {
     let path = device::resolve(drive)?;
-    if let Some(s) = State::all().into_iter().find(|s| s.wwid == path.wwid) {
+    if let Some(s) = State::all()
+        .into_iter()
+        .find(|s| s.key == path.wwid || s.paths.iter().any(|p| p.id == path.id))
+    {
         return Err(format!(
             "drive {} is mapped as {}; stop it first",
             path.wwid,

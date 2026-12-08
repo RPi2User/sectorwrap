@@ -1,5 +1,10 @@
-//! `sectorwrap run`: serve one drive path as `/dev/ublkbN` until stopped. systemd runs it as
-//! `sectorwrap@<key>.service`.
+//! `sectorwrap run`: serve one drive as `/dev/ublkbN` over all its paths until stopped.
+//! systemd runs it as `sectorwrap@<wwid>.service`.
+//!
+//! Every 5 s the worker looks for paths of the drive that are new, have come back or have
+//! vanished. It checks a path through a descriptor it keeps open (the path's anchor, see
+//! `paths.rs`): the drive's identity, TEST UNIT READY, capacity. Then it brings the path up and
+//! the queues start using it.
 //!
 //! If a worker dies, the kernel keeps the block device and holds new I/O (ublk user recovery);
 //! the next worker for the same key takes the device over and the kernel reissues what was in
@@ -9,14 +14,15 @@
 
 use crate::device::{self, DrivePath};
 use crate::log;
+use crate::paths::{PathInfo, Paths, MAX_PATHS};
 use crate::queue::{self, Queue};
 use crate::scsi::{Capacity, Drive};
-use crate::state::State;
+use crate::state::{PathState, State};
 use crate::trailer::Geometry;
 use crate::ublk::{self, Control, DevInfo, Params};
 use std::fs::{File, OpenOptions};
 use std::os::fd::AsRawFd;
-use std::sync::mpsc;
+use std::sync::{mpsc, Arc};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -25,9 +31,12 @@ const DEPTH: u16 = 64;
 const MAX_IO: usize = 512 << 10;
 const WAIT_FOR_DRIVE: Duration = Duration::from_secs(30);
 const MAX_RECOVERIES_PER_MINUTE: usize = 3;
+const PATH_CHECK: Duration = Duration::from_secs(5);
 
 struct Drv {
-    path: DrivePath,
+    wwid: String,
+    /// The paths that answered, each with its anchor.
+    paths: Vec<(DrivePath, Drive)>,
     cap: Capacity,
     geo: Geometry,
     write_cache: bool,
@@ -39,6 +48,7 @@ pub fn run(spec: &str) -> Result<(), String> {
     let mut ctl =
         Control::open().map_err(|e| format!("{}: {e} (is ublk_drv loaded?)", ublk::CONTROL))?;
     let me = std::process::id() as i32;
+    let unit = crate::unit(spec);
 
     // The drive may not be there yet (boot, a path coming back): wait for it.
     let started = Instant::now();
@@ -55,7 +65,7 @@ pub fn run(spec: &str) -> Result<(), String> {
                 // A device left by a crashed worker would hold its I/O forever: remove it.
                 if let Some(old) = State::all()
                     .into_iter()
-                    .find(|s| s.key == spec || s.sg == spec)
+                    .find(|s| s.key == spec || s.unit == unit)
                 {
                     abandon(&mut ctl, &old, "the drive is not reachable");
                 }
@@ -63,8 +73,7 @@ pub fn run(spec: &str) -> Result<(), String> {
             }
         }
     };
-    let key = drv.path.key().to_owned();
-    let name = format!("{key} ({})", drv.path.sg);
+    let key = drv.wwid.clone();
     let bytes = drv.cap.blocks * drv.geo.payload as u64;
     let physical = drv.geo.payload << drv.cap.per_physical_exp;
     let params = Params::basic(
@@ -77,9 +86,7 @@ pub fn run(spec: &str) -> Result<(), String> {
 
     let mut state = State {
         key: key.clone(),
-        sg: drv.path.sg.clone(),
-        wwid: drv.path.wwid.clone(),
-        hba_port: drv.path.hba_port.clone().unwrap_or_default(),
+        unit,
         pid: me,
         bytes,
         write_cache: drv.write_cache,
@@ -126,10 +133,22 @@ pub fn run(spec: &str) -> Result<(), String> {
         }
     };
     state.dev = dev;
+    let name = format!("/dev/ublkb{dev} ← {key}");
+
+    // Paths: bring up the ones that answered; their descriptors become the anchors.
+    let paths = Paths::new(&name, usize::from(queues))
+        .map_err(|e| fail(&mut ctl, &state, format!("eventfd: {e}")))?;
+    let paths = Arc::new(paths);
+    let mut anchors: Vec<Option<Drive>> = (0..MAX_PATHS).map(|_| None).collect();
+    for (path, anchor) in drv.paths {
+        if let Some(slot) = paths.bring_up(info(&path)) {
+            anchors[slot] = Some(anchor);
+        }
+    }
+    state.paths = path_states(&paths);
     state
         .write()
-        .map_err(|e| format!("{}: {e}", crate::state::DIR))?;
-    let name = format!("/dev/ublkb{dev} ← {name}");
+        .map_err(|e| fail(&mut ctl, &state, format!("{}: {e}", crate::state::DIR)))?;
 
     // Queues: each thread opens its sg descriptors, submits its fetch commands, then reports.
     let cdev = open_char_device(dev).map_err(|e| fail(&mut ctl, &state, e))?;
@@ -140,7 +159,7 @@ pub fn run(spec: &str) -> Result<(), String> {
             q,
             depth: DEPTH,
             cdev: cdev.as_raw_fd(),
-            sg: drv.path.sg.clone(),
+            paths: Arc::clone(&paths),
             geo: drv.geo,
             max_io: drv.max_io,
             write_cache: drv.write_cache,
@@ -184,16 +203,45 @@ pub fn run(spec: &str) -> Result<(), String> {
         drv.geo.block,
         bytes as f64 / 1e12
     );
-    log(6, &summary);
-    notify(&format!("READY=1\nSTATUS={summary}"));
+    log(6, &format!("{summary}; paths: {}", state.paths_text()));
+    notify(&format!("READY=1\nSTATUS={}", status_line(&paths, &state)));
 
     // Run until a stop signal, or until the device was stopped from outside (`sectorwrap stop`).
+    // Meanwhile watch the paths.
+    // The path checks run in a thread of their own: a SCSI command to a path whose host
+    // adapter is in error recovery waits until the recovery ends, however short its timeout.
+    let check = Check {
+        wwid: key.clone(),
+        cap: drv.cap,
+        geo: drv.geo,
+        max_io: drv.max_io,
+        name: name.clone(),
+    };
+    let checked_paths = Arc::clone(&paths);
+    thread::Builder::new()
+        .name("paths".into())
+        .spawn(move || {
+            let mut ignored: Vec<String> = Vec::new();
+            loop {
+                thread::sleep(PATH_CHECK);
+                check.paths(&checked_paths, &mut anchors, &mut ignored);
+            }
+        })
+        .map_err(|e| fail(&mut ctl, &state, format!("path check thread: {e}")))?;
     let reason = loop {
         if let Some(signal) = wait_signal(&signals, Duration::from_secs(1)) {
             break format!("signal {signal}");
         }
         if threads.iter().any(|t| t.is_finished()) {
             break "device stopped".to_owned();
+        }
+        let now = path_states(&paths);
+        if now != state.paths {
+            state.paths = now;
+            if let Err(e) = state.write() {
+                log(3, &format!("{name}: {}: {e}", crate::state::DIR));
+            }
+            notify(&format!("STATUS={}", status_line(&paths, &state)));
         }
     };
     notify("STOPPING=1");
@@ -211,27 +259,186 @@ pub fn run(spec: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Find and check the drive: block size, capacity, write cache, transfer limit.
+/// Find the drive and check every path to it: identity, readiness, block size, capacity; then
+/// the write cache and the transfer limit. At least one path must answer.
 fn probe(spec: &str) -> Result<Drv, String> {
-    let path = device::resolve(spec)?;
-    let drive = Drive::open(&path.sg).map_err(|e| format!("{}: {e}", path.sg))?;
-    let cap = drive
-        .capacity()
-        .map_err(|e| format!("{}: READ CAPACITY: {e}", path.sg))?;
+    let wwid = device::resolve(spec)?.wwid;
+    let mut answered: Vec<(DrivePath, Drive, Capacity)> = Vec::new();
+    let mut errors = Vec::new();
+    for path in device::paths_of(&wwid) {
+        match check_path(&path, &wwid) {
+            Ok((drive, cap)) => answered.push((path, drive, cap)),
+            Err(e) => errors.push(e),
+        }
+    }
+    let Some((first, drive, cap)) = answered.first() else {
+        return Err(if errors.is_empty() {
+            format!("no path to {wwid}")
+        } else {
+            errors.join("; ")
+        });
+    };
     let geo = Geometry::new(cap.block_size).ok_or(format!(
         "{}: {}-byte blocks are not supported",
-        path.sg, cap.block_size
+        first.sg, cap.block_size
     ))?;
     let write_cache = drive
         .write_cache()
-        .map_err(|e| format!("{}: MODE SENSE: {e}", path.sg))?;
+        .map_err(|e| format!("{}: MODE SENSE: {e}", first.sg))?;
+    let cap = *cap;
+    let mut paths = Vec::new();
+    for (path, drive, c) in answered {
+        if c.blocks != cap.blocks || c.block_size != cap.block_size {
+            log(
+                4,
+                &format!(
+                    "{}: another capacity than the first path; not used",
+                    path.sg
+                ),
+            );
+            continue;
+        }
+        paths.push((path, drive));
+    }
+    let max_io = paths
+        .iter()
+        .map(|(p, _)| max_io(p, geo))
+        .min()
+        .unwrap_or(MAX_IO);
     Ok(Drv {
-        max_io: max_io(&path, geo),
-        path,
+        wwid,
+        paths,
         cap,
         geo,
         write_cache,
+        max_io,
     })
+}
+
+/// Open a path and check that it reaches the drive `wwid` and that the drive is ready.
+/// Returns the open descriptor (the path's anchor) and the capacity.
+fn check_path(path: &DrivePath, wwid: &str) -> Result<(Drive, Capacity), String> {
+    let sg = &path.sg;
+    let drive = Drive::open_for_check(sg).map_err(|e| format!("{sg}: {e}"))?;
+    if !drive.has_wwid(wwid) {
+        return Err(format!("{sg} does not reach {wwid}"));
+    }
+    // A path that has just come back reports a UNIT ATTENTION (reset, nexus loss) first.
+    let mut ready = drive.test_unit_ready();
+    for _ in 0..2 {
+        if ready.is_ok() {
+            break;
+        }
+        ready = drive.test_unit_ready();
+    }
+    ready.map_err(|e| format!("{sg}: TEST UNIT READY: {e}"))?;
+    let cap = drive
+        .capacity()
+        .map_err(|e| format!("{sg}: READ CAPACITY: {e}"))?;
+    Ok((drive, cap))
+}
+
+fn info(path: &DrivePath) -> PathInfo {
+    PathInfo {
+        id: path.id.clone(),
+        sg: path.sg.clone(),
+        hba_port: path.hba_port.clone().unwrap_or_default(),
+    }
+}
+
+fn path_states(paths: &Paths) -> Vec<PathState> {
+    paths
+        .all()
+        .into_iter()
+        .map(|(p, up)| PathState {
+            id: p.id,
+            sg: p.sg,
+            hba_port: p.hba_port,
+            up,
+        })
+        .collect()
+}
+
+fn status_line(paths: &Paths, state: &State) -> String {
+    format!(
+        "{} of {} paths up: {}",
+        paths.up_count(),
+        paths.count(),
+        state.paths_text()
+    )
+}
+
+/// What a path must match to be used.
+struct Check {
+    wwid: String,
+    cap: Capacity,
+    geo: Geometry,
+    max_io: usize,
+    name: String,
+}
+
+impl Check {
+    /// Take down paths whose device has vanished; check paths that are down or new and bring
+    /// up those that pass. `ignored` remembers paths already reported as unusable.
+    fn paths(&self, paths: &Paths, anchors: &mut [Option<Drive>], ignored: &mut Vec<String>) {
+        let found = device::paths_of(&self.wwid);
+        for slot in 0..paths.count() {
+            let (generation, p) = paths.current(slot);
+            if paths.is_up(slot) && !found.iter().any(|f| f.id == p.id && f.sg == p.sg) {
+                paths.take_down(slot, generation, &format!("{} has vanished", p.sg));
+            }
+        }
+        for path in found {
+            if paths.slot_of(&path.id).is_some_and(|s| paths.is_up(s)) {
+                continue;
+            }
+            let Ok((anchor, cap)) = check_path(&path, &self.wwid) else {
+                continue; // still down; checked again in 5 s
+            };
+            let unusable = if cap.blocks != self.cap.blocks || cap.block_size != self.cap.block_size
+            {
+                Some("another capacity")
+            } else if max_io(&path, self.geo) < self.max_io {
+                Some("a smaller transfer limit")
+            } else {
+                None
+            };
+            let slot = match unusable {
+                Some(_) => None,
+                None => paths.bring_up(info(&path)),
+            };
+            match slot {
+                Some(slot) => {
+                    // the old anchor closes only now, after the generation has moved on
+                    anchors[slot] = Some(anchor);
+                    ignored.retain(|id| *id != path.id);
+                    log(
+                        5,
+                        &format!(
+                            "{}: path {} ({}) is up, {} of {} paths up",
+                            self.name,
+                            path.id,
+                            path.sg,
+                            paths.up_count(),
+                            paths.count()
+                        ),
+                    );
+                }
+                None if !ignored.contains(&path.id) => {
+                    ignored.push(path.id.clone());
+                    let why = unusable.unwrap_or("more paths than sectorwrap uses");
+                    log(
+                        4,
+                        &format!(
+                            "{}: path {} ({}) not used: {why}",
+                            self.name, path.id, path.sg
+                        ),
+                    );
+                }
+                None => {}
+            }
+        }
+    }
 }
 
 /// Largest request: 512 KiB of payload, less if the host adapter cannot transfer that much.

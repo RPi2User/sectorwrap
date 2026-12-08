@@ -3,6 +3,7 @@
 use std::fs::{File, OpenOptions};
 use std::io;
 use std::os::fd::AsRawFd;
+use std::os::unix::fs::OpenOptionsExt;
 
 const SG_IO: libc::c_ulong = 0x2285;
 pub const DXFER_NONE: i32 = -1;
@@ -103,14 +104,51 @@ pub fn sense_code(sense: &[u8]) -> (u8, u8, u8) {
     }
 }
 
-/// Worth an immediate retry: BUSY, TASK SET FULL, UNIT ATTENTION, ABORTED COMMAND and the
-/// host adapter's "try again" codes.
-pub fn transient(h: &SgIoHdr, sense: &[u8]) -> bool {
+/// What to do with a finished command.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Outcome {
+    Ok,
+    /// Worth an immediate retry: BUSY, TASK SET FULL, UNIT ATTENTION, ABORTED COMMAND, an
+    /// asymmetric access state in transition and the host adapter's "try again" codes.
+    Retry,
+    /// The drive did not answer: the path failed (no connection, timeout, transport error,
+    /// reset), or the drive reports this port unusable. The command is over; it may be sent
+    /// again on another path.
+    Path,
+    /// The drive answered with an error (medium, hardware, illegal request, ...).
+    Fail,
+}
+
+// Host byte (`enum scsi_host_status`) of commands that never got an answer from the drive.
+const DID_BUS_BUSY: u16 = 0x02;
+const DID_SOFT_ERROR: u16 = 0x0b;
+const DID_IMM_RETRY: u16 = 0x0c;
+const DID_REQUEUE: u16 = 0x0d;
+const DID_PASSTHROUGH: u16 = 0x0a;
+const DRIVER_TIMEOUT: u16 = 0x06;
+
+pub fn classify(h: &SgIoHdr, sense: &[u8]) -> Outcome {
+    if !failed(h) {
+        return Outcome::Ok;
+    }
+    match h.host_status {
+        0 => {}
+        DID_BUS_BUSY | DID_SOFT_ERROR | DID_IMM_RETRY | DID_REQUEUE => return Outcome::Retry,
+        DID_PASSTHROUGH => return Outcome::Fail,
+        // NO_CONNECT, TIME_OUT, BAD_TARGET, ABORT, PARITY, ERROR, RESET, TRANSPORT_DISRUPTED,
+        // TRANSPORT_FAILFAST, TRANSPORT_MARGINAL and anything newer
+        _ => return Outcome::Path,
+    }
     match h.status {
-        0x08 | 0x28 => true,
-        0x02 => matches!(sense_code(sense).0, 0x06 | 0x0b),
-        0 => matches!(h.host_status, 0x02 | 0x0b | 0x0c | 0x0d),
-        _ => false,
+        0 if h.driver_status & 0x0f == DRIVER_TIMEOUT => Outcome::Path,
+        0x08 | 0x28 => Outcome::Retry, // BUSY, TASK SET FULL
+        0x02 => match sense_code(sense) {
+            (0x06 | 0x0b, _, _) => Outcome::Retry, // UNIT ATTENTION, ABORTED COMMAND
+            (0x02, 0x04, 0x0a) => Outcome::Retry,  // asymmetric access state transition
+            (0x02, 0x04, 0x0b | 0x0c) => Outcome::Path, // target port standby, unavailable
+            _ => Outcome::Fail,
+        },
+        _ => Outcome::Fail,
     }
 }
 
@@ -147,12 +185,26 @@ pub struct Capacity {
 /// A drive opened for synchronous commands (SG_IO).
 pub struct Drive {
     file: File,
+    timeout_ms: u32,
 }
 
 impl Drive {
     pub fn open(path: &str) -> io::Result<Self> {
         Ok(Drive {
-            file: OpenOptions::new().read(true).write(true).open(path)?,
+            file: OpenOptions::new()
+                .read(true)
+                .write(true)
+                .custom_flags(libc::O_CLOEXEC)
+                .open(path)?,
+            timeout_ms: TIMEOUT_MS,
+        })
+    }
+
+    /// The same, with a shorter command timeout: for checking a path that may be failing.
+    pub fn open_for_check(path: &str) -> io::Result<Self> {
+        Ok(Drive {
+            timeout_ms: 5_000,
+            ..Drive::open(path)?
         })
     }
 
@@ -160,6 +212,7 @@ impl Drive {
     pub fn command(&self, cdb: &[u8], direction: i32, data: &mut [u8]) -> io::Result<usize> {
         let mut cmd = Cmd::new();
         cmd.prepare(cdb, direction, data.as_mut_ptr(), data.len(), 0);
+        cmd.hdr.timeout = self.timeout_ms;
         // SAFETY: the header points at `cmd` and `data`, which outlive the blocking ioctl.
         if unsafe { libc::ioctl(self.file.as_raw_fd(), SG_IO, &mut cmd.hdr) } < 0 {
             return Err(io::Error::last_os_error());
@@ -246,5 +299,119 @@ impl Drive {
     pub fn synchronize_cache(&self) -> io::Result<()> {
         self.command(&SYNCHRONIZE_CACHE10, DXFER_NONE, &mut [])
             .map(drop)
+    }
+
+    pub fn test_unit_ready(&self) -> io::Result<()> {
+        self.command(&[0; 6], DXFER_NONE, &mut []).map(drop)
+    }
+
+    /// Does the drive behind this very descriptor have the WWID `wwid` (sysfs form,
+    /// `naa.5000c500bb3502bc`)? Read from the NAA designator of the logical unit (VPD page
+    /// 0x83). A WWID of another kind cannot be checked this way and counts as a match.
+    pub fn has_wwid(&self, wwid: &str) -> bool {
+        let Some(naa) = wwid.strip_prefix("naa.") else {
+            return true;
+        };
+        self.vpd(0x83)
+            .is_some_and(|page| naa_designators(&page).any(|d| d.eq_ignore_ascii_case(naa)))
+    }
+}
+
+/// Hex strings of the NAA designators of the logical unit in a VPD page 0x83.
+fn naa_designators(page: &[u8]) -> impl Iterator<Item = String> + '_ {
+    let end = (4 + usize::from(u16::from_be_bytes([page[2], page[3]]))).min(page.len());
+    let mut at = 4;
+    std::iter::from_fn(move || {
+        while at + 4 <= end {
+            let d = &page[at..];
+            let len = usize::from(d[3]);
+            at += 4 + len;
+            // designator type 3 (NAA), association 0 (the logical unit)
+            if d[1] & 0x0f == 3 && d[1] & 0x30 == 0 && 4 + len <= d.len() {
+                return Some(d[4..4 + len].iter().map(|b| format!("{b:02x}")).collect());
+            }
+        }
+        None
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn hdr(status: u8, host: u16, driver: u16) -> SgIoHdr {
+        // SAFETY: plain data; all zero is valid.
+        let mut h: SgIoHdr = unsafe { std::mem::zeroed() };
+        h.status = status;
+        h.host_status = host;
+        h.driver_status = driver;
+        h
+    }
+
+    fn fixed(key: u8, asc: u8, ascq: u8) -> Vec<u8> {
+        let mut s = vec![0u8; 18];
+        s[0] = 0x70;
+        s[2] = key;
+        s[12] = asc;
+        s[13] = ascq;
+        s
+    }
+
+    #[test]
+    fn classify_host_codes() {
+        assert_eq!(classify(&hdr(0, 0, 0), &[]), Outcome::Ok);
+        for host in [0x01, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x0e, 0x0f, 0x14] {
+            assert_eq!(
+                classify(&hdr(0, host, 0), &[]),
+                Outcome::Path,
+                "host {host:#x}"
+            );
+        }
+        for host in [0x02, 0x0b, 0x0c, 0x0d] {
+            assert_eq!(
+                classify(&hdr(0, host, 0), &[]),
+                Outcome::Retry,
+                "host {host:#x}"
+            );
+        }
+        assert_eq!(classify(&hdr(0, 0x0a, 0), &[]), Outcome::Fail);
+        assert_eq!(classify(&hdr(0, 0, 0x06), &[]), Outcome::Path);
+    }
+
+    #[test]
+    fn classify_answers_of_the_drive() {
+        let check = |key, asc, ascq| classify(&hdr(0x02, 0, 0x08), &fixed(key, asc, ascq));
+        assert_eq!(check(0x06, 0x29, 0x00), Outcome::Retry); // power on, reset
+        assert_eq!(check(0x0b, 0x47, 0x00), Outcome::Retry); // aborted command
+        assert_eq!(check(0x02, 0x04, 0x0a), Outcome::Retry);
+        assert_eq!(check(0x02, 0x04, 0x0b), Outcome::Path);
+        assert_eq!(check(0x03, 0x11, 0x00), Outcome::Fail); // unrecovered read error
+        assert_eq!(check(0x04, 0x44, 0x00), Outcome::Fail);
+        assert_eq!(check(0x05, 0x21, 0x00), Outcome::Fail); // LBA out of range
+        assert_eq!(check(0x02, 0x3a, 0x00), Outcome::Fail); // medium not present
+        assert_eq!(classify(&hdr(0x08, 0, 0), &[]), Outcome::Retry);
+        assert_eq!(classify(&hdr(0x28, 0, 0), &[]), Outcome::Retry);
+        assert_eq!(classify(&hdr(0x18, 0, 0), &[]), Outcome::Fail); // reservation conflict
+                                                                    // descriptor format sense
+        let desc = [0x72, 0x03, 0x11, 0x00, 0, 0, 0, 0];
+        assert_eq!(classify(&hdr(0x02, 0, 0), &desc), Outcome::Fail);
+        let desc = [0x72, 0x06, 0x29, 0x00, 0, 0, 0, 0];
+        assert_eq!(classify(&hdr(0x02, 0, 0), &desc), Outcome::Retry);
+    }
+
+    #[test]
+    fn naa_of_the_logical_unit() {
+        // T10 vendor id (type 1), NAA of the target port (association 1), NAA of the LU
+        let mut page = vec![0x00, 0x83, 0x00, 0x00];
+        page.extend([0x02, 0x01, 0x00, 0x04, b'I', b'B', b'M', b' ']);
+        page.extend([
+            0x01, 0x93, 0x00, 0x08, 0x50, 0, 0xc5, 0, 0xbb, 0x35, 0x02, 0xbe,
+        ]);
+        page.extend([
+            0x01, 0x03, 0x00, 0x08, 0x50, 0, 0xc5, 0, 0xbb, 0x35, 0x02, 0xbc,
+        ]);
+        page[3] = (page.len() - 4) as u8;
+        let found: Vec<String> = naa_designators(&page).collect();
+        assert_eq!(found, ["5000c500bb3502bc"]);
     }
 }
