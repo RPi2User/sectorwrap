@@ -1,5 +1,6 @@
 //! Finding drives: sysfs knows every SCSI generic device, its logical unit (WWID) and, on SAS,
-//! the address of the target port it is reached through.
+//! the address of the drive port it is reached through. A dual-ported SAS drive shows up as
+//! two generic devices with the same WWID: one per path.
 
 use std::fs;
 use std::path::Path;
@@ -9,20 +10,15 @@ use std::path::Path;
 pub struct DrivePath {
     /// `/dev/sgN`
     pub sg: String,
-    /// Identity of the logical unit, the same on every path (`naa.5000c500bb3502bc`).
+    /// Identity of the logical unit, the same on every path (`naa.5000c500bb3502bc`). It names
+    /// the drive's systemd unit `sectorwrap@<wwid>.service`.
     pub wwid: String,
-    /// SAS address of the drive port this path ends at (`0x5000c500bb3502be`), if SAS.
-    pub port: Option<String>,
-    /// HBA port the path leaves the host through (`6:2`), if SAS.
+    /// Stable name of this path: the SAS address of the drive port it ends at
+    /// (`0x5000c500bb3502be`), else the SCSI address (`6:0:3:0`). Unlike `sgN`, a SAS address
+    /// survives reboots and rescans.
+    pub id: String,
+    /// HBA port the path leaves the host through (`6:1`), if SAS.
     pub hba_port: Option<String>,
-}
-
-impl DrivePath {
-    /// Stable name of this path: the drive port's SAS address, else the WWID. It survives
-    /// reboots (unlike `sgN`) and names the systemd unit `sectorwrap@<key>.service`.
-    pub fn key(&self) -> &str {
-        self.port.as_deref().unwrap_or(&self.wwid)
-    }
 }
 
 fn read(path: &Path) -> Option<String> {
@@ -44,10 +40,12 @@ fn path_of(name: &str) -> Option<DrivePath> {
             .filter(|p| p.matches(':').count() == 1)
             .map(str::to_owned)
     });
+    let id = read(&dev.join("sas_address"))
+        .or_else(|| Some(target.file_name()?.to_str()?.to_owned()))?;
     Some(DrivePath {
         sg: format!("/dev/{name}"),
         wwid,
-        port: read(&dev.join("sas_address")),
+        id,
         hba_port,
     })
 }
@@ -69,8 +67,14 @@ pub fn all() -> Vec<DrivePath> {
     names.iter().filter_map(|n| path_of(n)).collect()
 }
 
-/// Find the path a user means: `/dev/sgN`, `/dev/sdX`, a `/dev/disk/by-*` link, a drive port
-/// address (`0x5000…`, one path) or a WWID (`naa.…`, the first path found).
+/// Every path to the drive with this WWID.
+pub fn paths_of(wwid: &str) -> Vec<DrivePath> {
+    all().into_iter().filter(|p| p.wwid == wwid).collect()
+}
+
+/// Find the path a user means: `/dev/sgN`, `/dev/sdX`, a `/dev/disk/by-*` link, a path ID
+/// (drive port address `0x5000…` or SCSI address) or a WWID (`naa.…`, the first path found).
+/// Callers that serve a drive use the path only to learn the drive's WWID.
 pub fn resolve(spec: &str) -> Result<DrivePath, String> {
     if spec.starts_with('/') {
         let real = fs::canonicalize(spec).map_err(|e| format!("{spec}: {e}"))?;
@@ -93,7 +97,7 @@ pub fn resolve(spec: &str) -> Result<DrivePath, String> {
     }
     all()
         .into_iter()
-        .find(|p| p.port.as_deref() == Some(spec))
+        .find(|p| p.id == spec)
         .or_else(|| all().into_iter().find(|p| p.wwid == spec))
         .ok_or(format!("no drive or drive port {spec} found"))
 }

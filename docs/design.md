@@ -57,32 +57,79 @@ application / file system / md
    │
 sectorwrap worker: one thread per queue (up to 4), queue depth 64
    │  per request: build the device blocks (copy + CRC32C) or check them
-   │  one READ(16) / WRITE(16) per request, sent with a non-blocking write() on /dev/sgN
-   │  (sg v3); completions arrive as poll events in the same io_uring
-/dev/sgN ── SAS HBA ── drive (528-byte blocks)
+   │  one READ(16) / WRITE(16) per request, sent with a non-blocking write() on the
+   │  /dev/sgN of one path (sg v3); completions arrive as poll events in the same io_uring
+/dev/sgN, /dev/sgM ── SAS HBA ports ── enclosure modules ── drive ports A, B (528-byte blocks)
 ```
 
 - No thread ever waits for the drive. The full queue depth reaches it.
-- The sg driver queues at most 16 commands per open file, so each queue opens `/dev/sgN` four
-  times; tag t uses file t/16.
+- The sg driver queues at most 16 commands per open file, so each queue opens the `/dev/sgN`
+  of every path four times; tag t uses file t/16 of whichever path it is sent on.
 - Requests carry up to 512 KiB of payload. Buffers are allocated once per tag.
 - Failed commands are retried up to five times when the condition is transient (BUSY, TASK
-  SET FULL, UNIT ATTENTION, ABORTED COMMAND, host "try again" codes). Otherwise the request
-  ends with EIO and the cause is logged.
+  SET FULL, UNIT ATTENTION, ABORTED COMMAND, host "try again" codes). A command that failed
+  because of its path is sent again on another path (see Paths). Otherwise the request ends
+  with EIO and the cause is logged.
 - FLUSH: the drive's write cache bit (WCE) is read at start. Without a volatile cache the device
   is write-through and the kernel sends no flushes; with one, a flush becomes SYNCHRONIZE CACHE.
 - Not supported: discard and write-zeroes.
 
+## Paths
+
+A dual-ported SAS drive appears once per path, as two generic devices with the same WWID. The
+worker serves the drive (its WWID) over all of them. A path is named by the SAS address of the
+drive port it ends at, or by its SCSI address where there is none; a path that comes back as
+another `sgN` keeps its name and its slot. The worker and the queues share a table of up to
+four paths (`src/paths.rs`): the worker brings paths up, a queue takes a path down.
+
+1. **Drive or path?** `scsi::classify` sorts every failed command:
+   - *Retry* on any path: BUSY, TASK SET FULL, UNIT ATTENTION, ABORTED COMMAND, an asymmetric
+     access state in transition, and the host codes BUS_BUSY, SOFT_ERROR, IMM_RETRY, REQUEUE.
+   - *Path*: the drive gave no answer. Every other host code (NO_CONNECT, TIME_OUT,
+     BAD_TARGET, ABORT, ERROR, RESET, TRANSPORT_DISRUPTED, TRANSPORT_FAILFAST,
+     TRANSPORT_MARGINAL, ...), a driver timeout, NOT READY "target port in standby /
+     unavailable state", a `write()` refused with ENODEV or ENXIO, and POLLHUP on the
+     descriptor (the device is going away).
+   - *Fail*: the drive answered with an error (medium, hardware, illegal request, ...), or the
+     trailer check failed. EIO, no path change: another path reaches the same medium.
+2. **Only what is surely over is sent again.** A command goes to another path only after its
+   end has been read back with a path error, or if `write()` refused it. By then the SCSI
+   layer has ended it (abort after a timeout, I_T nexus loss, device removal), so a late copy
+   cannot reach the drive after a newer write to the same blocks. Two properties of the sg
+   driver make this hold: without `SG_FLAG_DIRECT_IO` it copies the data of a write when the
+   command is submitted, so the reused buffer cannot change what an old command writes; and
+   with O_NONBLOCK, `read()` keeps returning finished commands while the device goes away
+   (EAGAIN, never ENODEV, while commands are outstanding).
+3. **A path is taken down** by the first command that fails because of it. Its other commands
+   end on their own and are sent again on another path. A request may fail on paths at most
+   twice the number of paths, so that a hanging drive cannot make it bounce forever.
+4. **No path left:** requests wait up to 30 s for a path (a 1-second io_uring timeout checks
+   them), then end with EIO. The device stays; when a path returns, I/O continues.
+5. **Load:** each request goes to the usable path with the fewest commands of its queue on it;
+   ties take turns.
+
+**Bringing a path up.** A thread of the worker checks every 5 s for paths that are new, have
+come back, or have vanished from sysfs. It opens a candidate, reads the drive's NAA identifier
+(VPD page 0x83) through that very descriptor, sends TEST UNIT READY (repeated to consume a
+UNIT ATTENTION after a reset) and READ CAPACITY, and compares capacity and transfer limit with
+the device's. Then it keeps the descriptor open (the path's *anchor*), moves the path's
+generation on and wakes the queues through an eventfd each. A queue opens the path's
+`/dev/sgN` anew when it sees a new generation, but only once no command is left on its old
+descriptors. While the anchor is open, the kernel does not give its sg number to another
+device, so a queue that opens the device by name and still sees the same generation afterwards
+has reached the checked drive. The checks run in a thread of their own because a SCSI command
+to a host adapter in error recovery waits until the recovery ends, whatever its timeout.
+
 ## Lifecycle
 
-Each drive path is a systemd service `sectorwrap@KEY.service` running `sectorwrap run KEY`.
+Each drive is a systemd service `sectorwrap@WWID.service` running `sectorwrap run WWID`.
 `sectorwrap start` and `stop` drive these services. A worker:
 
-1. Waits up to 30 s for the drive, then reads its capacity, block size, write cache bit and
-   transfer limit.
+1. Waits up to 30 s for the drive (any path), then checks every path as above and reads the
+   capacity, block size, write cache bit and transfer limit (the smallest of the paths).
 2. Creates the ublk device with user recovery (`UBLK_F_USER_RECOVERY_REISSUE`), or takes over
    the device a dead worker left behind (see below). It records the mapping in
-   `/run/sectorwrap/KEY.state`.
+   `/run/sectorwrap/WWID.state` together with its paths.
 3. Starts the queue threads, starts the device and reports `READY=1` to systemd.
 4. Runs until SIGTERM, or until the device is stopped from outside. Then it stops the device,
    deletes it without waiting for its last user, and removes the state file.
@@ -104,8 +151,8 @@ during shutdown. The worker runs with `argv[0]` = `@sectorwrap`, so the final ki
 `systemd-shutdown` spares it. File systems and md arrays on top are closed while the worker
 still serves them.
 
-**One path per drive.** Before mapping, sectorwrap compares the drive's WWID with every active
-mapping. It refuses a second path to the same drive, and it refuses to format a mapped drive.
+**One mapping per drive.** Every way to name a drive leads to its WWID, and the state file is
+named after it, so a drive is mapped once. `format` refuses a mapped drive.
 
 ## Files
 
@@ -117,6 +164,7 @@ mapping. It refuses a second path to the same drive, and it refuses to format a 
 | `src/trailer.rs` | on-disk format and CRC32C |
 | `src/scsi.rs` | sg v3 header, CDBs, synchronous commands |
 | `src/ublk.rs` | the ublk control and I/O interface |
-| `src/device.rs` | drives and paths from sysfs, keys |
-| `src/state.rs` | `/run/sectorwrap/KEY.state` |
+| `src/paths.rs` | the path table shared by the worker and its queues |
+| `src/device.rs` | drives and paths from sysfs, path names |
+| `src/state.rs` | `/run/sectorwrap/WWID.state` |
 | `sectorwrap@.service` | the systemd unit |
