@@ -1,6 +1,8 @@
 # Results
 
-sectorwrap 0.1.0 (release build) on real hardware.
+Release builds on real hardware: the sections up to "The drives against their data sheet" were
+measured with sectorwrap 0.1.0, which used one path per drive; "Paths" with 0.2.0, which uses
+all paths of a drive.
 
 | | |
 |---|---|
@@ -49,6 +51,57 @@ sequentially just before (an SSD answers reads of deallocated blocks without tou
 - **Two drives at once** (sequential write 1M, QD16, 60 s): 496 and 495 MB/s, together 991 MB/s.
   Splitting the drives over the two paths does not add bandwidth; it is for redundancy.
 - **Format:** 1.6 TB in 73–80 s (WRITE SAME with UNMAP), verified.
+
+## Paths
+
+sectorwrap 0.2.0, SSD 1 with both ports: path A through HBA port 1, path B through HBA port 2.
+For "1 path", path B was set offline (`/sys/class/scsi_device/…/device/state`), so the device
+ran on path A alone. Same method as above (fio, io_uring, direct, 10 s per point, reads on data
+written just before), Linux 7.3.6.
+
+| Workload | 1 path | 2 paths | Change |
+|---|---:|---:|---:|
+| Sequential read 512K, QD16 | 515 MB/s | 701 MB/s | +36 % |
+| Sequential read 512K, QD32 | 513 MB/s | 664 MB/s | +29 % |
+| Sequential read 128K, QD32 | 527 MB/s | 782 MB/s | +48 % |
+| Sequential write 512K, QD16 | 486 MB/s | 485 MB/s | ±0 |
+| Random read 4K, 2 × QD32 | 84,448 IOPS | 120,798 IOPS | +43 % |
+| Random write 4K, 2 × QD32 | 107,586 IOPS | 104,888 IOPS | −2.5 % |
+| Random read 4K, QD1 | 6,834 IOPS, 140 / 189 µs | 6,832 IOPS, 140 / 196 µs | ±0 |
+
+- Reads gain what the drive gives over its second port; writes are limited by the drive.
+- At queue depth 1 the second path changes nothing.
+
+**Failover.** fio wrote randomly (4K–512K, QD32) with CRC32C checksums and verified the data
+continuously, while all four HBA phys of one port were switched off for 25 s and on again
+(`/sys/class/sas_phy/phy-6:N/enable`):
+
+| Test | Errors | Data written and verified | Longest I/O | Path back after switching on |
+|---|---:|---:|---:|---:|
+| SSD 1, path B off | 0 | 16 GB | 1.98 s | 36 s |
+| SSD 1, path A off | 0 | 17 GB | 1.97 s | 6 s |
+| md RAID1 over SSD 1 + 2, path B off | 0 | 17 GB | 3.92 s | 35 s |
+
+- The command that was on the link when it went down ended with host status
+  TRANSPORT_DISRUPTED after about 2 s; it and everything after it went over the other path. A
+  drive whose path had no I/O at that moment noticed when its `sgN` vanished.
+- md kept both legs: `[UU]`, 0 failed devices, no resync.
+- When the port came back, the HBA announced the drives again one after another over up to
+  35 s, each under a new `sgN` (once even `sg0`). sectorwrap used each path in the 5-second
+  check after the drive appeared.
+
+**Emulated faults.** A two-host `scsi_debug` with 528-byte blocks (one logical unit, two
+paths) under the same fio load:
+
+| Fault | Result |
+|---|---|
+| one path offline, back after 10 s | 0 errors; all I/O on the other path; path back 1 s after it was |
+| one path removed, host rescanned (new `sgN`) | 0 errors; path found again under its new `sgN` |
+| both paths offline for 10 s | 0 errors; requests waited up to 10.9 s |
+| both paths offline for 40 s | EIO after 30.0 s; device stayed; I/O worked again when a path returned |
+| medium error | EIO for the block, no path change |
+| command timeout on both paths | 0 errors; the hung write took 64.7 s (60 s timeout, error recovery, reissue) |
+| worker killed with SIGKILL | taken over within the same second with both paths; 0 errors |
 
 ## Integrity
 
@@ -117,7 +170,7 @@ MB/s here count the 528-byte blocks on the link.
   - data layout.
 - What remains is IBM firmware 6214 with its 528/4224 format. It refuses every other format, so
   firmware and format cannot be told apart.
-- sectorwrap uses one port per drive. Over both ports a drive reads about 25 % more
-  sequentially and 40 % more randomly (119,000 instead of 84,500 IOPS).
+- Over both ports a drive reads about 25 % more sequentially and 40 % more randomly (119,000
+  instead of 84,500 IOPS). sectorwrap 0.2 uses both ports (see Paths).
 
 The full study (notebook, raw data, scripts) is kept in the Git tag `research-final`.
